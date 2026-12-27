@@ -1,0 +1,197 @@
+# dotway-cloud
+
+Single-owner library. Protocol references checked: [dots-bridge](https://github.com/uezo/dots-bridge/tree/main/src/dots_bridge) (bridge.py, mcp.py, auth.py), OpenAI [MCP Events](https://developers.openai.com/plugins/build/mcp-events) and [authentication](https://developers.openai.com/plugins/build/auth). Uses stateless initialize-based Streamable HTTP JSON responses, not MCP 2.0, SSE, replay, DCR, cancellation or upstream's local management API.
+
+## Local checks
+
+From the workspace root with dependencies cached, use `cargo test --offline -p dotway-cloud --test loopback` for the in-process Dot stand-in and synthetic ACP peer, or `cargo test --offline -p dotway-cloud` for the regular suite. Leave `isolated_hermes` ignored: it requires a separate seeded fixture gateway, never a live profile. Use temporary ledgers, synthetic credentials and `tests/common`'s fake transport. No tunnel, registration, real callback or account is needed.
+
+## Integration contract
+
+- Construct `Endpoint::new(https_origin, exact_chatgpt_callback)`. Register `resource()` as the MCP URL. Use a predefined client, URL-safe client ID and random URL-safe secret (at least 32 characters). The host supplies those credentials and a separate persistent random 32-byte ledger key from OS credential storage. Use a private local SQLite path per owner/registration. Changing the registration or key requires a new ledger; no migration yet.
+- `Cloud::open(path, Config, Arc<dyn Transport>)`. The blocking approval callback **must** require explicit, time-bounded local owner approval for each pairing attempt; never auto-approve. Keep approval disabled outside pairing. No credentials, webhook objects or message contents in logs. Inject a fixture transport for tests. Only explicitly select `Arc::new(Https)` for consented production use; it makes real network requests (public IPv4 only, TLS, no redirects or proxies).
+- `cloud.bind(0).await` binds 127.0.0.1 and returns the address and owned server task. Stop accepting via task abort; already started blocking operations may finish. The parent owns exposure, rate limits, pause and lifecycle. Never expose a management router. OAuth discovery, authorize, token and POST /mcp are the only routes. Check `authorized()` separately from `subscriptions()`; `disconnect()` clears grants and subscriptions. **Omitting `scope` requests all three scopes**, including `agents:act` (`src/http.rs`). For messaging only, explicitly request `events:read messages:reply`. Review `Approval.scopes` and reject unwanted authority.
+- Run synchronous calls on blocking workers. Validate owner, agent permissions and a fresh session generation in the host before calling `dispatch(&session, stable_request_key, channel, text)`. One active subscription must match. Retry the same logical request only with the same key. A 2xx means admission, not a reply. Inspect `receipt(&session, key)` after failure. No automatic retries, including transient errors: the local no-uncertain-replay contract takes precedence. A 410 removes the subscription. Resolve uncertain outcomes manually, never by changing the key.
+- `receive(&session)` claims progress/final messages only for that origin. Call `close_session` when a binding becomes stale. Independently poll `receive_push(channel)` for owner inbox data, never instructions or automatic dispatch. Claims are durable and at most once: a crash after claim can lose presentation, not replay an action. No native chat history.
+- The encrypted snapshot is read in full and rewritten on change. Intended for small pilot ledgers only; no compaction or automatic deletion. Keep the database and key together across restarts; do not roll back to an old snapshot. No live account or external callback testing.
+
+## Desktop routing (opt in)
+
+The plugin's authenticated HTTP `/mcp` handles events, `report_progress`,
+`reply_to_app`, independent `send_to_app` pushes and gated `agent_*` calls.
+It does **not** serve local `message_dot` or `bridge_*` tools. Those use a
+profile-bound MCP ticket, not an OAuth token. Never forward IPC or ACP ports.
+
+For a local history-only fixture, attach a trusted absolute policy path on a
+blocking worker and retain both guards. No HTTP listener or agent is needed.
+
+```rust
+use dotway_cloud::{Cloud, Error, Host, Ipc, Protocol};
+fn attach(cloud: &Cloud, path: &std::path::Path) -> Result<(Host, Ipc), Error> {
+    cloud.set_dot_access(false);
+    let host = cloud.routes(path)?;
+    let mcp = host.listen("editor-v1", Protocol::Mcp)?;
+    Ok((host, mcp))
+}
+```
+
+Use an existing, isolated absolute workspace directory (Windows: `C:/.../workspace`).
+The example assumes local access is enabled. `set_local_access(false)` stops
+local listeners; issue fresh tickets after re-enabling. For `Protocol::Acp`,
+a channel and either `dot.create` or both `dot.load` and `dot.history` are required.
+
+```json
+{
+  "owner":"desktop-owner",
+  "profiles":[{
+    "id":"editor-v1",
+    "workspace":"/approved/workspace",
+    "channel":"default",
+    "dot":{"history":true}
+  }]
+}
+```
+
+- Owner must match Config. Permissions default false. Use one unique ID per
+  profile/workspace/approval generation. Use dedicated IDs for separate local
+  clients; MCP tickets for the same profile deliberately share one session.
+  Reserve that agent namespace for this adapter, not direct dispatch. Config
+  is pinned in the encrypted ledger; to change it revoke the old ID, remove it
+  and use a fresh ID. The pin covers settings, **not** executable contents.
+  Host must verify executable identity, paths, profile arguments and session
+  ownership, protect config from untrusted writes and require local approval.
+  Never read config from a project, cloud request or agent. Trust the selected
+  peer to enforce its profile/workspace; this is not a sandbox. Do not bind
+  the bridge back to itself. For local-client-only profiles omit program and agent.
+- Plugin discovery is not authorization: *** can advertise schemas
+  before routing is enabled. `agent_profiles {}` requires `agents:act` and
+  returns no IDs when Dot access is off. Profile actions also require Dot
+  access, an eligible profile and `agent.launch` with a trusted absolute
+  program. `desktop_routes(policy_bytes, gate)` additionally checks the host
+  gate, an unexpired non-code grant and a live matching subscription.
+- `agent_profile` reports actions. `agent_list`, `agent_session` (exact ID) and `agent_find` (ID/title)
+  require list; `agent_read`, `agent_search` and `agent_semantic_search`
+  require load **and** history. Keep `workspace_history` unset to restrict sessions to
+  approved and locally created IDs. With list, load and history, enabling it
+  extends discovery and reads to workspace-listed sessions, not sends.
+  `agent_new` requires create; `agent_send` requires send and can auto-load
+  an approved session with read permission. `agent_cancel` requires send and
+  cancel plus the active session and request. Peer capabilities still apply. One turn per
+  profile, 60s per ACP call. Cancel requests are not confirmation; inspect
+  stopReason. Reuse stable request IDs: new and prompt reserve before I/O and
+  duplicates fail closed, including after crash. No automatic replay or
+  forwarding of any push, progress, reply or agent output.
+- `host.pause(true)` persists across restart, blocks routed operations and
+  new listeners; resume via `pause(false)` before reissuing tickets. Already
+  dispatched work may finish. `host.revoke(id)` permanently denies a profile,
+  invalidates its listeners and stops its direct ACP child. Drop Ipc to retire
+  one ticket; drop Host on shutdown. Stop the public server separately.
+  OAuth disconnect, independent inbox and direct Cloud calls retain their old
+  semantics; gate direct calls separately. Handle storage failures as fatal.
+- For each listener install `ipc.ticket()` bytes **as a secret**, atomically in
+  a private non-project directory (owner-only ACL on Windows, 0700 directory
+  and 0600 file on Unix). Protect against symlinks. Never log or pass bytes in
+  argv. Rotate files and restart stdio clients after host restart. Remove on
+  shutdown. The host owns that secure storage, not the CLI. Local IPC is
+  separate IPv4 loopback TCP on an ephemeral port, mutually authenticated
+  and encrypted with a random per-listener AES-GCM key and connection-bound,
+  ordered frames. Never publish this port. Ticket possession authorizes the
+  bound protocol and profile, not a particular OS process.
+
+### Read approved history from a non-Hermes ACP agent
+
+For a peer that speaks ACP over stdio, use a trusted host policy like this
+**instead of** the local listener fixture above. Match the configured owner,
+use existing absolute paths and replace the synthetic session ID with one the
+owner verified for this exact peer profile and workspace. The example assumes
+an ACP executable dedicated to that profile. If needed, supply the peer's
+verified profile-selection arguments in `args`; the routing ID alone does not
+select an account. Do not put secrets in arguments.
+
+```json
+{
+  "owner": "desktop-owner",
+  "profiles": [{
+    "id": "research-v1",
+    "workspace": "/approved/research",
+    "program": "/opt/example/bin/research-acp",
+    "args": [],
+    "sessions": ["fixture-42"],
+    "agent": {"launch": true, "list": true, "load": true, "history": true}
+  }]
+}
+```
+
+This permits launching the peer and reading the approved session, not creating
+sessions or sending prompts. Leave `workspace_history` unset. Use the authenticated
+plugin `/mcp` with Dot access enabled and `agents:act` approved. Check
+`agent_profiles` and `agent_profile` first: they report policy, not negotiated
+peer support. Each block below is the `params` object for one `tools/call`.
+
+List approved metadata. The peer must advertise `sessionCapabilities.list`;
+only rows matching the workspace `cwd` exactly are eligible. Use `agent_find`
+for title or ID searches, not message text.
+
+```json
+{"name":"agent_list","arguments":{"profile":"research-v1"}}
+```
+
+Read by exact approved ID. Listing does not imply history support. The peer
+must advertise `loadSession` and replay text during `session/load`. A peer
+may support neither operation, or return only partial history. If listing is
+unsupported, an explicitly approved ID can still be read when load works.
+
+```json
+{"name":"agent_read","arguments":{"profile":"research-v1","session":"fixture-42"}}
+```
+
+Search replayed text for a literal keyword, ignoring case:
+
+```json
+{"name":"agent_search","arguments":{"profile":"research-v1","query":"timeout","session":"fixture-42"}}
+```
+
+Rank related text across the profile's approved histories:
+
+```json
+{"name":"agent_semantic_search","arguments":{"profile":"research-v1","query":"slow connections"}}
+```
+
+`session` is optional for both searches. Supply it to
+narrow the search to one approved ID. Omitting it never grants access to other
+profiles, workspaces or unapproved sessions. Both searches depend on the text
+the peer replays. Semantic ranking uses local latent semantic analysis of that
+corpus, not an external embedding service. A small corpus or unfamiliar query
+terms can yield poor matches; check the source with `agent_read`.
+
+## Stdio entry point
+
+Build `cargo build --offline --release -p dotway-cloud --bin dotway-stdio`.
+Configure the MCP client or ACP editor to run the resulting absolute executable
+path (Windows: dotway-stdio.exe) with one argument, the absolute path to the
+corresponding **live** ticket. The executable connects to an existing listener;
+it does not create a host, policy or ticket.
+
+One newline-delimited JSON-RPC connection per process. Protocol is fixed by
+the listener, not CLI input. MCP: initialize, notifications/initialized,
+tools/call message_dot {requestId,text}, bridge_receipt {requestId} or
+bridge_history {limit:1..100}, or bridge_search {query, limit?}. ACP v1: initialize, session/new (exact cwd,
+empty mcpServers), session/prompt (text only; supply stable
+_meta["dotbridge/requestId"]). Save the returned local sessionId. Optional
+extensions: _dotbridge/resume {sessionId,cwd} requires dot.load **and**
+dot.history and a still-open ID created on this profile. _dotbridge/receipt
+{sessionId,requestId} and _dotbridge/history {sessionId,limit} require current
+session. dot.create gates new, dot.send gates both outbound protocols,
+dot.history gates all record reads. Records are JSON strings containing the
+local key, receipt, sent text and correlated progress/final only. No native Dot
+history or new cloud context. Close stale generations via Cloud::close_session
+(owner, profile ID, "mcp" or returned ACP sessionId).
+
+Send needs one active subscription matching channel. Both clients wait up to
+60s after dispatch for the matching final, never treat admission as a reply.
+Read receipts after timeout or uncertainty; no automatic retry. Request keys
+max 128 bytes. A pre-dispatch failure can leave a durable claim without a
+receipt. History reads are non-consuming; don't also present the same records
+through receive. Streams have a 1 MiB frame bound, so use small history limits.
+The synchronous facade cannot interrupt an in-flight webhook. Reconnect after
+idle socket timeout (one hour).

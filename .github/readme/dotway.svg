@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="2048" height="2048">
+<rect width="256" height="256" rx="59" fill="#171719"/>
+<g fill="#fff">
+<path id="dot" transform="translate(25 25)" fill-rule="evenodd" d="M60 8 C69 8 76 4 85 11 C94 18 95 29 93 38 C92 42 100 45 100 56 C100 69 92 77 82 80 C76 82 78 90 68 96 C57 103 45 100 38 93 C35 90 34 90 30 91 C14 93 4 78 8 62 C10 56 -2 49 0.6 34 C2 24 9 21 19 20 C26 19 24 10 33 4 C42 -2 52 -1 60 8ZM31 44a6 9.5 0 1 0 12 0a6 9.5 0 1 0 -12 0ZM57 44a6 9.5 0 1 0 12 0a6 9.5 0 1 0 -12 0Z"/>
+<path id="squircle" d="M181 134C220 134 228 142 228 181S220 228 181 228 134 220 134 181 142 134 181 134Z"/>
+</g>
+<g id="exchange" stroke="white" stroke-width="12" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<path d="M148 69H170Q190 69 190 89V106M171 88L190 107 209 88"/>
+<path d="M108 187H86Q66 187 66 167V150M47 168L66 149 85 168"/>
+</g></svg>

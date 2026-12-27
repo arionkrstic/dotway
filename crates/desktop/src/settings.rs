@@ -1,0 +1,930 @@
+use super::*;
+#[cfg(windows)]
+pub(crate) fn startup(change: Option<bool>) -> Option<bool> {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe().ok()?;
+    let value = format!("\"{}\"", exe.to_str()?);
+    let run = |verb: &str, extra: &[&str]| {
+        std::process::Command::new(r"C:\Windows\System32\reg.exe")
+            .creation_flags(0x08000000)
+            .args([
+                verb,
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "Dot Way",
+            ])
+            .args(extra)
+            .output()
+            .ok()
+    };
+    let query = || {
+        let out = run("query", &[])?;
+        if !out.status.success() {
+            return Some(false);
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.trim_end().ends_with(&value))
+            .then_some(true)
+    };
+    let old = query()?;
+    if let Some(on) = change
+        && on != old
+    {
+        let result = if on {
+            run("add", &["/t", "REG_SZ", "/d", &value, "/f"])
+        } else {
+            run("delete", &["/f"])
+        }?;
+        if !result.status.success() {
+            return None;
+        }
+        return query();
+    }
+    Some(old)
+}
+#[cfg(not(windows))]
+pub(crate) fn startup(change: Option<bool>) -> Option<bool> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = exe.to_str()?;
+    #[cfg(target_os = "macos")]
+    let (file, body) = (
+        dirs::home_dir()?.join("Library/LaunchAgents/app.dotbridge.desktop.plist"),
+        mac_login(exe),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (file, body) = (
+        dirs::config_dir()?.join("autostart/dotbridge.desktop"),
+        linux_login(exe)?,
+    );
+    let old = match std::fs::symlink_metadata(&file) {
+        Ok(m) if m.is_file() && m.len() < 32768 && std::fs::read_to_string(&file).ok()? == body => {
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        _ => return None,
+    };
+    match change {
+        Some(true) if !old => {
+            use std::io::Write;
+            std::fs::create_dir_all(file.parent()?).ok()?;
+            std::fs::File::create_new(&file)
+                .ok()?
+                .write_all(body.as_bytes())
+                .ok()?;
+            startup(None)
+        }
+        Some(false) if old => {
+            std::fs::remove_file(file).ok()?;
+            startup(None)
+        }
+        _ => Some(old),
+    }
+}
+#[cfg(any(test, target_os = "macos"))]
+fn mac_login(exe: &str) -> String {
+    let path = exe
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>app.dotbridge.desktop</string><key>ProgramArguments</key><array><string>{path}</string></array><key>RunAtLoad</key><true/></dict></plist>"#
+    )
+}
+#[cfg(any(test, target_os = "linux"))]
+fn linux_login(exe: &str) -> Option<String> {
+    if exe.chars().any(char::is_control) {
+        return None;
+    }
+    let path = exe
+        .replace('\\', r"\\\\")
+        .replace('%', "%%")
+        .replace('"', r#"\\""#)
+        .replace('`', r"\\`")
+        .replace('$', r"\\$");
+    Some(format!(
+        "[Desktop Entry]\nType=Application\nName=Dot Way\nExec=\"{path}\"\n"
+    ))
+}
+fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
+}
+fn first_login(
+    marker: &std::path::Path,
+    mut apply: impl FnMut(Option<bool>) -> Option<bool>,
+) -> bool {
+    if marker.try_exists().unwrap_or(true) {
+        return apply(None) == Some(true);
+    }
+    let Some(dir) = marker.parent() else {
+        return false;
+    };
+    if private_dir(dir).is_err() || std::fs::File::create_new(marker).is_err() {
+        return apply(None) == Some(true);
+    }
+    apply(Some(true)) == Some(true)
+}
+pub(crate) fn initial_login() -> bool {
+    if rune::is_headless() {
+        return true;
+    }
+    dirs::data_local_dir()
+        .is_some_and(|dir| first_login(&dir.join("DotBridge/login-initialized"), startup))
+}
+fn tray_policy(path: &std::path::Path, change: Option<bool>) -> std::io::Result<bool> {
+    use std::fs;
+    match change {
+        Some(true) if path.try_exists()? => fs::remove_file(path)?,
+        Some(false) => {
+            private_dir(path.parent().unwrap())?;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?;
+        }
+        _ => {}
+    }
+    Ok(!path.try_exists()?)
+}
+pub(crate) fn close_to_tray(change: Option<bool>) -> Option<bool> {
+    if rune::is_headless() {
+        return change.or(Some(true));
+    }
+    tray_policy(
+        &dirs::data_local_dir()?.join("DotBridge/quit-on-close"),
+        change,
+    )
+    .ok()
+}
+impl Desktop {
+    fn set_tray(&mut self, on: bool) {
+        if close_to_tray(Some(on)) == Some(on) {
+            self.quit_on_close = !on;
+            self.notice = "";
+        } else {
+            self.notice = "Couldn’t save the close setting.";
+        }
+    }
+
+    pub(crate) fn open_settings(&mut self) {
+        self.settings_page = SettingsPage::Main;
+        self.confirm_reset = false;
+        self.settings = true;
+        self.notice = "";
+    }
+    pub(crate) fn finish(&mut self) {
+        if matches!(self.state, ViewState::AgentsActive)
+            && self.health.stage == 4
+            && !self.health.failed
+        {
+            self.send(Action::Finish);
+        }
+    }
+    fn set_startup(&mut self, on: bool) {
+        if !rune::is_headless() && startup(Some(on)) == Some(on) {
+            self.startup = on;
+            self.notice = "";
+        } else {
+            self.notice = "Couldn’t update login settings.";
+        }
+    }
+    pub(crate) fn settings_back(&mut self) {
+        if self.settings_page == SettingsPage::Main {
+            self.close_settings();
+        } else {
+            self.open_settings();
+        }
+    }
+    pub(crate) fn close_settings(&mut self) {
+        self.settings = false;
+        self.confirm_reset = false;
+        self.notice = "";
+    }
+    fn set_local(&mut self, on: bool) {
+        self.send(Action::Permission(on));
+    }
+    fn set_dot(&mut self, on: bool) {
+        self.send(Action::Dot(on));
+    }
+    fn set_connected(&mut self, on: bool) {
+        if on {
+            if let Some(a) = self.model.request() {
+                self.send(a);
+            }
+        } else {
+            self.send(Action::Retry);
+        }
+    }
+    fn reset_connection(&mut self) {
+        self.send(Action::Reset);
+    }
+    fn change_gateway(&mut self) {
+        self.close_settings();
+        self.finished = false;
+        self.send(Action::StartOver);
+    }
+}
+use rune::{Cursor, El, TextStyle, col, el, row, text, tok::type_};
+
+use crate::update::{
+    UpdateAvailability, UpdateError, UpdateOffer, Updater, UserApproval, installer, native::Release,
+};
+
+const INSTALL_UPDATE_LABEL: &str = "Open installer";
+
+fn display_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let normalized = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    if let Ok(parsed) = semver::Version::parse(normalized)
+        && parsed.patch == 0
+        && parsed.pre.is_empty()
+        && parsed.build.is_empty()
+    {
+        return format!("v{}.{}", parsed.major, parsed.minor);
+    }
+    format!("v{normalized}")
+}
+
+fn update_available_copy(version: &semver::Version) -> String {
+    format!(
+        "Dot Way {} is available.",
+        display_version(&version.to_string())
+    )
+}
+
+#[derive(Default)]
+pub(crate) enum Updates {
+    #[default]
+    Idle,
+    Checking,
+    Offer(Box<UpdateOffer>),
+    Native(Box<Release>),
+    Installing,
+    Status(&'static str),
+}
+impl Desktop {
+    fn check_updates(&mut self) {
+        if !matches!(self.updates, Updates::Idle | Updates::Status(_)) {
+            return;
+        }
+        let Some(handle) = self.window.clone() else {
+            return;
+        };
+        if rune::is_headless() {
+            self.updates = Updates::Status("Updates aren’t available in this build.");
+            return;
+        }
+        self.updates = Updates::Checking;
+        std::thread::spawn(move || {
+            if !crate::update::UpdateConfig::is_configured() {
+                let result = installer::check();
+                handle.update(move |s, _| {
+                    s.updates = match result {
+                        Ok(Some(o)) => Updates::Native(Box::new(o)),
+                        Ok(None) => Updates::Status("No newer version available."),
+                        Err(e) => Updates::Status(e.user_message()),
+                    }
+                });
+                return;
+            }
+            let result = Updater::from_build_env().and_then(|u| u.check_for_updates());
+            handle.update(move |s, _| {
+                s.updates = match result {
+                    Ok(UpdateAvailability::Available(o)) => Updates::Offer(Box::new(o)),
+                    Ok(UpdateAvailability::NoReleases { .. }) => {
+                        Updates::Status("No releases available.")
+                    }
+                    Ok(UpdateAvailability::UpToDate { .. }) => {
+                        Updates::Status("Dot Way is up to date.")
+                    }
+                    Err(e) => Updates::Status(e.user_message()),
+                }
+            });
+        });
+    }
+    fn install_update(&mut self) {
+        let Some(handle) = self.window.clone() else {
+            return;
+        };
+        if rune::is_headless() {
+            return;
+        }
+        if let Updates::Native(offer) = &self.updates {
+            let release = offer.clone();
+            self.updates = Updates::Installing;
+            std::thread::spawn(move || {
+                let result = installer::install(&release);
+                handle.update(move |s, _| {
+                    s.updates = Updates::Status(match result {
+                        Ok(()) if release.name.ends_with(".tar.gz") => {
+                            "Extract the archive into a new folder."
+                        }
+                        Ok(()) => "Finish the update in the installer.",
+                        Err(e) => e.user_message(),
+                    })
+                });
+            });
+            return;
+        }
+        if !matches!(self.updates, Updates::Offer(_)) {
+            return;
+        }
+        let Updates::Offer(offer) = std::mem::replace(&mut self.updates, Updates::Installing)
+        else {
+            return;
+        };
+        let approval = UserApproval::confirm(&offer);
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(), UpdateError> {
+                let u = Updater::from_build_env()?;
+                let staged = u.download_and_verify(&offer, &approval, None)?;
+                u.wait_exit_then_apply(&staged, &approval, true, &[])
+            })();
+            match result {
+                Ok(()) => {
+                    handle.quit();
+                }
+                Err(e) => {
+                    handle.update(move |s, _| s.updates = Updates::Status(e.user_message()));
+                }
+            }
+        });
+    }
+}
+// Access permissions are independent of connection health.
+fn connection_status(s: &Desktop) -> Option<&'static str> {
+    if !s.health.online {
+        Some("Offline")
+    } else if !s.health.authorized {
+        Some("Sign-in required")
+    } else if !s.health.subscribed {
+        Some("Waiting for event subscription")
+    } else {
+        None
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsPage {
+    #[default]
+    Main,
+    Connection,
+}
+
+impl crate::view::Style {
+    fn settings_switch(
+        &self,
+        key: &'static str,
+        label: &'static str,
+        on: bool,
+        set: fn(&mut Desktop, bool),
+    ) -> El {
+        let t = self.t;
+        let track = row()
+            .size(34., 20.)
+            .padding(3.)
+            .radius(10.)
+            .motion(self.spring)
+            .fill(if on { t.text } else { t.control_off })
+            .child(
+                el().size(if on { 14. } else { 0. }, 14.)
+                    .motion(self.spring),
+            )
+            .child(el().size(14., 14.).radius(7.).fill(t.bg));
+        row()
+            .key(key)
+            .role("switch")
+            .label(label)
+            .checked(on)
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(2., 2., t.indicator)
+            .cursor(Cursor::Pointer)
+            .radius(6.)
+            .px(14.)
+            .min_h(50.)
+            .gap(12.)
+            .center_y()
+            .hover(t.hover)
+            .press(t.press)
+            .motion(self.spring)
+            .on_press(move |s: &mut Desktop| set(s, !on))
+            .child(
+                text(label)
+                    .font(type_::BODY)
+                    .color(t.text)
+                    .grow(1.)
+                    .min_w(0.)
+                    .wrap(),
+            )
+            .child(track)
+    }
+
+    fn settings_link(&self, key: &'static str, label: &'static str, page: SettingsPage) -> El {
+        let t = self.t;
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(2., 2., t.indicator)
+            .cursor(Cursor::Pointer)
+            .radius(6.)
+            .px(14.)
+            .min_h(50.)
+            .center_y()
+            .hover(t.hover)
+            .press(t.press)
+            .motion(self.spring)
+            .on_press(move |s: &mut Desktop| {
+                s.settings_page = page;
+                s.notice = "";
+            })
+            .child(text(label).font(type_::BODY).color(t.text).grow(1.))
+            .child(
+                text("→")
+                    .font(TextStyle::new(18., 500.))
+                    .color(t.text_secondary),
+            )
+    }
+    pub(super) fn settings(&self, s: &Desktop) -> El {
+        let t = self.t;
+        let title = match s.settings_page {
+            SettingsPage::Main => "Settings",
+            SettingsPage::Connection => "Connection details",
+        };
+        let mut header = row().center_y().child(
+            text(title)
+                .font(TextStyle::new(24., 600.))
+                .color(t.text)
+                .grow(1.),
+        );
+        if s.settings_page == SettingsPage::Main && connection_status(s).is_none() {
+            header = header
+                .gap(6.)
+                .child(
+                    text("✓")
+                        .key("health-check")
+                        .font(TextStyle::new(17., 600.))
+                        .color(t.text),
+                )
+                .child(text("Connected").font(type_::BODY).color(t.text_secondary));
+        }
+        let mut panel = col().gap(14.).child(header);
+        if !s.notice.is_empty() {
+            panel = panel.child(self.info(s.notice));
+        }
+        match s.settings_page {
+            SettingsPage::Main => panel.child(self.preferences(s)),
+            SettingsPage::Connection => panel.child(self.connection_details(s)),
+        }
+    }
+    fn preferences(&self, s: &Desktop) -> El {
+        let t = self.t;
+        let h = &s.health;
+        let heading =
+            |label: &'static str| text(label).font(TextStyle::new(16., 600.)).color(t.text);
+        let group = || col().radius(10.).fill(t.card);
+        let mut connection = group().child(self.settings_switch(
+            "connected",
+            "Bridge connection",
+            h.online,
+            Desktop::set_connected,
+        ));
+        if let Some(issue) = connection_status(s) {
+            connection = connection.child(self.info(issue));
+        }
+        let mut panel = col().gap(24.).child(connection.child(self.settings_link(
+            "details",
+            "Connection details",
+            SettingsPage::Connection,
+        )));
+        if h.subscribed {
+            let mut controls = group();
+            controls = controls.child(self.settings_switch(
+                "local",
+                "Local agents can access Dot",
+                h.local,
+                Desktop::set_local,
+            ));
+            if h.inbound && !h.agent_grant {
+                controls = controls.child(self.info(
+                    "To use sessions, reconnect Dot Way in ChatGPT and approve agent access.",
+                ));
+            } else if h.inbound {
+                controls = controls.child(self.settings_switch(
+                    "dot",
+                    if h.hermes {
+                        "Dot can read and create ACP chats"
+                    } else {
+                        "Dot can access local agents"
+                    },
+                    h.dot,
+                    Desktop::set_dot,
+                ));
+                if h.hermes && h.dot {
+                    if h.has_reader {
+                        controls = controls.child(self.settings_switch(
+                            "hermes-chats",
+                            "Dot can read default Hermes chats",
+                            h.chats,
+                            |s, on| s.send(Action::HermesChats(on)),
+                        ));
+                    }
+                    controls = controls.child(self.settings_switch(
+                        "hermes-prompts",
+                        "Let Dot run or stop new Hermes tasks",
+                        h.prompts,
+                        |s, on| s.send(Action::HermesPrompts(on)),
+                    ));
+                }
+            }
+            panel = panel.child(
+                col()
+                    .gap(9.)
+                    .child(heading("Agent permissions"))
+                    .child(controls),
+            );
+        }
+        let startup = self.settings_switch(
+            "startup",
+            "Start Dot Way at login",
+            s.startup,
+            Desktop::set_startup,
+        );
+        let desktop = group().child(startup).child(self.settings_switch(
+            "close-tray",
+            "Close to system tray",
+            !s.quit_on_close,
+            Desktop::set_tray,
+        ));
+        panel
+            .child(col().gap(9.).child(heading("Desktop")).child(desktop))
+            .child(self.updates(s))
+            .child(self.credit())
+    }
+    fn connection_details(&self, s: &Desktop) -> El {
+        let t = self.t;
+        let h = &s.health;
+        let mut requests = col().gap(16.).padding(16.).radius(10.).fill(t.card);
+        for (label, count) in [
+            ("Total requests", h.total),
+            ("Completed", h.completed),
+            ("Failed", h.failures),
+        ] {
+            requests = requests.child(
+                row()
+                    .center_y()
+                    .child(
+                        text(label)
+                            .font(type_::BODY)
+                            .color(t.text_secondary)
+                            .grow(1.),
+                    )
+                    .child(text(count.to_string()).font(type_::TITLE).color(t.text)),
+            );
+        }
+        let mut actions = col().gap(18.);
+        if s.confirm_reset {
+            actions = actions
+                .child(self.info("Reset this connection? You’ll need to set it up again."))
+                .child(
+                    row()
+                        .gap(8.)
+                        .child(
+                            self.button("cancel-reset", "Cancel", false, true, |s| {
+                                s.confirm_reset = false;
+                            })
+                            .grow(1.),
+                        )
+                        .child(
+                            self.button("confirm-reset", "Reset connection", true, true, |s| {
+                                if std::mem::take(&mut s.confirm_reset) {
+                                    s.reset_connection();
+                                }
+                            })
+                            .grow(1.),
+                        ),
+                );
+        } else {
+            if !s.gateway.is_empty() {
+                actions = actions.child(
+                    col()
+                        .padding(16.)
+                        .radius(10.)
+                        .fill(t.card)
+                        .gap(8.)
+                        .child(text("Gateway").font(type_::BODY).color(t.text_secondary))
+                        .child(
+                            text(s.gateway.trim_start_matches("https://").to_string())
+                                .font(type_::BODY)
+                                .color(t.text)
+                                .wrap(),
+                        ),
+                );
+            }
+            actions = actions
+                .child(
+                    self.button(
+                        "change-gateway",
+                        "Change gateway",
+                        true,
+                        true,
+                        Desktop::change_gateway,
+                    )
+                    .h(44.),
+                )
+                .child(
+                    self.button("reset", "Reset connection…", false, h.online, |s| {
+                        s.confirm_reset = true;
+                    })
+                    .h(44.),
+                );
+        }
+        let panel = col().gap(28.);
+        let panel = if h.online || h.total > 0 {
+            panel.child(requests)
+        } else {
+            panel
+        };
+        panel.child(actions)
+    }
+    fn updates(&self, s: &Desktop) -> El {
+        let t = self.t;
+        let check = self
+            .button(
+                "check-updates",
+                "Check for updates",
+                true,
+                true,
+                Desktop::check_updates,
+            )
+            .h(48.);
+        let progress = |message: &str| row().min_h(48.).center().child(self.info(message));
+        let body = match &s.updates {
+            Updates::Idle => check,
+            Updates::Status(msg) => col().gap(12.).child(self.info(msg)).child(check),
+            Updates::Checking => progress("Checking for updates…"),
+            Updates::Installing => progress("Downloading and verifying the update…"),
+            Updates::Offer(_) | Updates::Native(_) => {
+                let (message, label) = match &s.updates {
+                    Updates::Offer(o) => (update_available_copy(&o.version), "Update and restart"),
+                    Updates::Native(o) => (
+                        format!("Dot Way {} is available.", display_version(&o.version)),
+                        if o.name.ends_with(".tar.gz") {
+                            "Open archive"
+                        } else {
+                            INSTALL_UPDATE_LABEL
+                        },
+                    ),
+                    _ => unreachable!(),
+                };
+                col().gap(12.).child(self.info(&message)).child(
+                    row()
+                        .gap(8.)
+                        .child(
+                            self.button("later", "Not now", false, true, |s| {
+                                s.updates = Updates::Idle
+                            })
+                            .fill(t.card)
+                            .h(48.)
+                            .flex_basis(0.)
+                            .grow(1.),
+                        )
+                        .child(
+                            self.button("install", label, true, true, Desktop::install_update)
+                                .h(48.)
+                                .flex_basis(0.)
+                                .grow(1.),
+                        ),
+                )
+            }
+        };
+        let header = row()
+            .center_y()
+            .gap(12.)
+            .child(
+                text("Updates")
+                    .font(TextStyle::new(16., 600.))
+                    .color(t.text)
+                    .grow(1.),
+            )
+            .child(
+                text(display_version(env!("CARGO_PKG_VERSION")))
+                    .key("app-version")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+            );
+        col().gap(9.).child(header).child(body)
+    }
+    fn credit(&self) -> El {
+        let t = self.t;
+        col()
+            .key("credit")
+            .center()
+            .child(self.info("Created by Arion Krstic"))
+            .child(
+                row()
+                    .key("author")
+                    .role("button")
+                    .label("arionkrstic.dev")
+                    .focusable(true)
+                    .press_on_return()
+                    .focus_ring(2., 2., t.indicator)
+                    .cursor(Cursor::Pointer)
+                    .radius(6.)
+                    .px(8.)
+                    .min_h(48.)
+                    .center()
+                    .hover(t.hover)
+                    .press(t.press)
+                    .motion(self.spring)
+                    .on_press(|s: &mut Desktop| {
+                        if !rune::is_headless() && open::that("https://arionkrstic.dev").is_err() {
+                            s.notice = "https://arionkrstic.dev";
+                        }
+                    })
+                    .child(
+                        col()
+                            .gap(1.)
+                            .child(text("arionkrstic.dev").font(type_::BODY).color(t.text))
+                            .child(el().key("author-underline").h(1.).w_full().fill(t.text)),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_defaults_on_once() {
+        assert!(linux_login("/bin/a b%u").unwrap().contains("b%%u"));
+        assert!(linux_login("a\nb").is_none());
+        assert!(mac_login("/a&b").contains("a&amp;b"));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("initialized");
+        let mut state = false;
+        assert!(first_login(&path, |change| {
+            state = change.unwrap_or(state);
+            Some(state)
+        }));
+        assert!(state);
+        assert!(!first_login(&path, |change| {
+            assert_eq!(change, None);
+            Some(false)
+        }));
+    }
+    #[test]
+    fn close_policy_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quit-on-close");
+        assert_eq!(tray_policy(&path, None).unwrap(), true);
+        for enabled in [false, true] {
+            assert_eq!(tray_policy(&path, Some(enabled)).unwrap(), enabled);
+            let restored = tray_policy(&path, None).unwrap();
+            assert_eq!(restored, enabled);
+            assert_eq!(
+                close(restored),
+                if enabled { Action::Hide } else { Action::Quit }
+            );
+        }
+    }
+    #[test]
+    fn healthy_requires_all_three_checks_but_neither_access_permission() {
+        let mut s = Desktop::default();
+        s.health.local = false;
+        s.health.dot = false;
+        for bits in 0..8 {
+            s.health.online = bits & 1 != 0;
+            s.health.authorized = bits & 2 != 0;
+            s.health.subscribed = bits & 4 != 0;
+            assert_eq!(connection_status(&s).is_none(), bits == 7);
+        }
+    }
+    #[test]
+    fn formats_release_version_dynamically() {
+        for (raw, expected) in [
+            ("1.0.0", "v1.0"),
+            ("0.1.0", "v0.1"),
+            ("2.3.0", "v2.3"),
+            ("1.2.3", "v1.2.3"),
+            ("1.0.0-beta.1", "v1.0.0-beta.1"),
+            ("1.0.0+build.5", "v1.0.0+build.5"),
+            ("v1.0.0", "v1.0"),
+            ("custom", "vcustom"),
+        ] {
+            assert_eq!(display_version(raw), expected, "{raw}");
+        }
+    }
+    #[test]
+    fn main_settings_inlines_version_updates_and_author() {
+        fn find<'a>(node: &'a El, key: &str) -> Option<&'a El> {
+            if node.key_ref() == Some(key) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| find(child, key))
+        }
+        let mut s = Desktop::default();
+        s.settings = true;
+        s.finished = true;
+        s.health = crate::native::Health {
+            online: true,
+            authorized: true,
+            subscribed: true,
+            local: true,
+            inbound: true,
+            hermes: true,
+            has_reader: true,
+            dot: true,
+            agent_grant: true,
+            ..Default::default()
+        };
+        for dark in [false, true] {
+            let style = crate::view::Style {
+                t: rune::tok::theme(dark),
+                spring: rune::Spring::NONE,
+            };
+            let tree = style.settings(&s);
+            assert!(find(&tree, "about").is_none());
+            for key in [
+                "connected",
+                "details",
+                "local",
+                "dot",
+                "hermes-chats",
+                "hermes-prompts",
+                "startup",
+                "close-tray",
+                "app-version",
+                "check-updates",
+                "credit",
+                "author",
+                "author-underline",
+            ] {
+                assert!(find(&tree, key).is_some(), "dark={dark} missing {key}");
+            }
+            assert!(find(&tree, "check-updates").unwrap().cold.focus.enabled);
+            assert!(find(&tree, "author").unwrap().cold.focus.enabled);
+        }
+    }
+    #[test]
+    fn updates_offer_shows_confirmation_and_keeps_credit() {
+        fn find<'a>(node: &'a El, key: &str) -> Option<&'a El> {
+            if node.key_ref() == Some(key) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| find(child, key))
+        }
+        let offer = UpdateOffer {
+            repository: "https://github.com/dotway-test/dotway".into(),
+            channel: "win".into(),
+            package_id: "DotWay".into(),
+            current_version: semver::Version::parse("1.0.0").unwrap(),
+            version: semver::Version::parse("1.2.0").unwrap(),
+            file_name: "DotWay-1.2.0-full.nupkg".into(),
+            size: 1024,
+            sha256: "0".repeat(64),
+            notes_markdown: String::new(),
+        };
+        assert_eq!(
+            update_available_copy(&offer.version),
+            "Dot Way v1.2 is available."
+        );
+        assert_eq!(INSTALL_UPDATE_LABEL, "Open installer");
+        let style = crate::view::Style {
+            t: rune::tok::theme(false),
+            spring: rune::Spring::NONE,
+        };
+        let mut s = Desktop::default();
+        s.settings = true;
+        s.updates = Updates::Offer(Box::new(offer));
+        let tree = style.settings(&s);
+        assert!(find(&tree, "check-updates").is_none());
+        assert!(find(&tree, "later").unwrap().cold.focus.enabled);
+        assert!(find(&tree, "install").unwrap().cold.focus.enabled);
+        for key in ["app-version", "credit", "author", "author-underline"] {
+            assert!(find(&tree, key).is_some(), "missing {key}");
+        }
+        s.updates = Updates::Checking;
+        let checking = style.settings(&s);
+        assert!(find(&checking, "check-updates").is_none());
+        assert!(find(&checking, "install").is_none());
+        s.updates = Updates::Installing;
+        let installing = style.settings(&s);
+        assert!(find(&installing, "check-updates").is_none());
+        assert!(find(&installing, "install").is_none());
+        s.updates = Updates::Status("Dot Way is up to date.");
+        let status = style.settings(&s);
+        assert!(find(&status, "check-updates").is_some());
+    }
+}

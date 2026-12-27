@@ -1,0 +1,617 @@
+use super::*;
+use axum::body::{Body, to_bytes};
+use dotway_cloud::{Error, Webhook};
+use serde_json::{Value, json};
+const ADDRESS: &str = "https://bridge.example.org";
+const CB: &str = "https://chatgpt.com/connector/oauth/test";
+
+struct Echo;
+impl Transport for Echo {
+    fn post(&self, w: Webhook) -> Result<dotway_cloud::Response, Error> {
+        assert_eq!(w.url, "https://receiver.example/hook");
+        let body: Value = serde_json::from_slice(&w.body).unwrap();
+        Ok(dotway_cloud::Response {
+            status: 200,
+            body: json!({"challenge":body["challenge"]}),
+        })
+    }
+}
+async fn json_response(response: Response) -> Value {
+    assert_eq!(response.status(), 200);
+    serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap()
+}
+#[tokio::test]
+async fn challenge_rotates_and_cancel_closes_existing_gateway() {
+    let front = Arc::new(Mutex::new(Front::new()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let app = gateway(front.clone(), cancel.clone(), Arc::default());
+    let get = |path: &str| {
+        app.clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+    };
+    assert_eq!(get("/mcp").await.unwrap().status(), 404);
+    let (path, value) = front.lock().unwrap().challenge();
+    assert!(!path.contains(&value));
+    let response = get(&path).await.unwrap();
+    assert_eq!(to_bytes(response.into_body(), 100).await.unwrap(), value);
+    let (new, _) = front.lock().unwrap().challenge();
+    assert_ne!(path, new);
+    assert_eq!(get(&path).await.unwrap().status(), 404);
+    cancel.store(true, SeqCst);
+    assert_eq!(get(&new).await.unwrap().status(), 503);
+}
+
+#[tokio::test]
+async fn registration_has_discovery_but_no_oauth_or_management() {
+    let app = discovery(ADDRESS);
+    let get = |path: &str| {
+        app.clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+    };
+    for path in ["/authorize", "/token", "/agents", "/admin"] {
+        assert_eq!(get(path).await.unwrap().status(), 404);
+    }
+    let res = json_response(
+        get("/.well-known/oauth-protected-resource/mcp")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res["resource"], format!("{ADDRESS}/mcp"));
+    let response = app
+        .oneshot(Request::post("/mcp").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    assert!(
+        response.headers()["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .contains(ADDRESS)
+    );
+}
+
+fn approval_request() -> Approval {
+    Approval {
+        client_id: "fixture".into(),
+        callback: CB.into(),
+        scopes: "events:read".into(),
+    }
+}
+
+#[test]
+fn cancellation_overrides_a_queued_approval() {
+    let gate = Gate {
+        armed: AtomicBool::new(true),
+        cancel: Arc::default(),
+    };
+    assert!(!gate.ask(approval_request(), |prompt| {
+        prompt.answer.send(true).unwrap();
+        gate.cancel.store(true, SeqCst);
+    }));
+    assert!(gate.cancel.load(SeqCst));
+    gate.arm();
+    assert!(!gate.ask(approval_request(), |_| panic!("cancelled gate prompted")));
+}
+
+#[test]
+fn denial_consumes_the_arm_and_stale_decisions_cannot_answer_a_new_request() {
+    let gate = Gate {
+        armed: AtomicBool::new(true),
+        cancel: Arc::default(),
+    };
+    let mut stale = None;
+    assert!(!gate.ask(approval_request(), |prompt| {
+        prompt.answer.send(false).unwrap();
+        stale = Some(prompt.answer);
+    }));
+    let stale = stale.unwrap();
+    assert!(!gate.ask(approval_request(), |_| panic!("denial left gate armed")));
+    gate.arm();
+    assert!(gate.ask(approval_request(), |prompt| {
+        assert!(stale.send(true).is_err());
+        prompt.answer.send(true).unwrap();
+    }));
+}
+
+#[tokio::test]
+async fn local_decision_exact_callback_exchange_subscription_and_restart() {
+    exercise(ADDRESS).await;
+    exercise(dotway_cloud::RELAY_ORIGIN).await;
+}
+async fn exercise(address: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.sqlite");
+    let entry =
+        keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
+    let mut identity = Identity::load(&entry, &path).unwrap();
+    if address == dotway_cloud::RELAY_ORIGIN {
+        identity.bind_relay(&path).unwrap();
+        let key = identity.relay_key.as_ref().unwrap();
+        assert_eq!(identity.id, format!("{:x}", Sha256::digest(key)));
+        assert_ne!(identity.secret, *key);
+    }
+    identity.callback = Some(CB.into());
+    identity.store(&entry).unwrap();
+    let gate = Arc::new(Gate {
+        armed: AtomicBool::new(false),
+        cancel: Arc::default(),
+    });
+    let decision = Arc::new(AtomicBool::new(false));
+    let approval = {
+        let gate = gate.clone();
+        let decision = decision.clone();
+        Arc::new(move |req| {
+            gate.ask(req, |prompt| {
+                assert_eq!(prompt.request.callback, CB);
+                prompt.answer.send(decision.load(SeqCst)).unwrap();
+            })
+        })
+    };
+    let open =
+        |callback: &str| identity.open(&path, address, callback, approval.clone(), Arc::new(Echo));
+    assert!(open("https://chatgpt.com/connector/oauth/different").is_err());
+    {
+        let cloud = open(CB).unwrap();
+        let front = Arc::new(Mutex::new(Front::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        front.lock().unwrap().router =
+            Some(observed(cloud.router(), move |msg| tx.send(msg).unwrap()));
+        let app = gateway(front, Arc::default(), Arc::default());
+        let verifier = "v".repeat(43);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
+        let get = |callback: &str| {
+            let url = format!(
+                "/authorize?response_type=code&client_id={}&redirect_uri={callback}&state=fixture&resource={address}/mcp&code_challenge_method=S256&code_challenge={challenge}",
+                identity.id
+            );
+            app.clone()
+                .oneshot(Request::get(url).body(Body::empty()).unwrap())
+        };
+        gate.arm();
+        assert_eq!(
+            get("https://chatgpt.com/connector/oauth/test2")
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        assert!(
+            get(CB).await.unwrap().headers()["location"]
+                .to_str()
+                .unwrap()
+                .contains("access_denied")
+        );
+        decision.store(true, SeqCst);
+        assert!(
+            get(CB).await.unwrap().headers()["location"]
+                .to_str()
+                .unwrap()
+                .contains("access_denied")
+        );
+        assert!(!cloud.authorized().unwrap());
+        gate.arm();
+        let redirect = get(CB).await.unwrap();
+        let location = Url::parse(redirect.headers()["location"].to_str().unwrap()).unwrap();
+        assert_eq!(redirect.status(), 303);
+        assert!(
+            location
+                .query_pairs()
+                .any(|(k, v)| k == "iss" && v == address)
+        );
+        let code = location
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        for suffix in ["", "&client_secret=incorrect"] {
+            let response=app.clone().oneshot(Request::post("/token").header("content-type","application/x-www-form-urlencoded").header("tailscale-user-login","owner@example.org").body(Body::from(format!("grant_type=authorization_code&code={code}&client_id={}&redirect_uri={CB}&resource={address}/mcp&code_verifier={verifier}{suffix}",identity.id))).unwrap()).await.unwrap();
+            assert_eq!(response.status(), 400);
+            assert!(!cloud.authorized().unwrap());
+        }
+        for value in [None, Some(identity.secret.as_str())] {
+            let mut req = Request::post("/mcp")
+                .header("content-type", "application/json")
+                .header("tailscale-user-login", "owner@example.org")
+                .header("x-forwarded-for", "127.0.0.1");
+            if let Some(v) = value {
+                req = req.header("authorization", format!("Bearer {v}"));
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    req.body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                    ))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 401);
+        }
+        let token=json_response(app.clone().oneshot(Request::post("/token")
+            .header("content-type","application/x-www-form-urlencoded")
+            .body(Body::from(format!("grant_type=authorization_code&code={code}&client_id={}&client_secret={}&redirect_uri={CB}&resource={address}/mcp&code_verifier={verifier}",identity.id,identity.secret))).unwrap()).await.unwrap()).await;
+        assert_eq!(token["access_token"].as_str().unwrap().len(), 43);
+        assert_eq!(token["scope"], "events:read messages:reply agents:act");
+        assert_eq!(token["resource"], format!("{address}/mcp"));
+        let results: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            results.iter().map(Result::is_ok).collect::<Vec<_>>(),
+            [false, false, false, true, false, false, true]
+        );
+        let stages: Vec<_> = results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|e| e))
+            .map(|msg| msg.split_once('.').unwrap().0)
+            .collect();
+        assert_eq!(
+            stages,
+            [
+                "Sign-in request rejected",
+                "Request declined or timed out",
+                "Request declined or timed out",
+                "Approved",
+                "Token exchange failed",
+                "Token exchange failed",
+                "Token issued"
+            ]
+        );
+        let ambiguous = Request::post("/mcp")
+            .header("content-type", "application/json")
+            .header(
+                "authorization",
+                format!("Bearer {}", token["access_token"].as_str().unwrap()),
+            )
+            .header("authorization", "Bearer wrong")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            ))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(ambiguous).await.unwrap().status(), 401);
+        assert!(cloud.authorized().unwrap());
+        assert!(cloud.subscriptions().unwrap().is_empty());
+        let params = json!({"name":"app.message.created","arguments":{},"delivery":{"mode":"webhook","url":"https://receiver.example/hook","secret":format!("whsec_{}",base64::engine::general_purpose::STANDARD.encode([7;32]))}});
+        let result = json_response(
+            app.oneshot(
+                Request::post("/mcp")
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", token["access_token"].as_str().unwrap()),
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"jsonrpc":"2.0","id":1,"method":"events/subscribe","params":params})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert!(result["result"]["id"].is_string());
+    }
+    drop(identity);
+    let restored = Identity::load(&entry, &path).unwrap();
+    assert_eq!(restored.callback.as_deref(), Some(CB));
+    let reopened = restored
+        .open(&path, address, CB, approval, Arc::new(Echo))
+        .unwrap();
+    entry.delete_credential().unwrap();
+    assert!(Identity::load(&entry, &path).is_err());
+    assert!(reopened.authorized().unwrap());
+    assert_eq!(reopened.subscriptions().unwrap().len(), 1);
+    let ticket = Arc::new(keyring::Entry::new_with_credential(Box::new(
+        keyring::mock::MockCredential::default(),
+    )));
+    let copy = ticket.clone();
+    let mut agents =
+        super::super::local::Local::new(dir.path().to_owned(), move |_| Ok(copy.clone()));
+    let lease = Lease {
+        chats: Arc::default(),
+        prompts: Arc::default(),
+        session: Arc::new(AtomicBool::new(true)),
+        cancel: Arc::default(),
+    };
+    agents
+        .start(reopened.clone(), OWNER, lease.clone())
+        .unwrap();
+    assert!(!ticket.get_password().unwrap().is_empty());
+    lease.cancel.store(true, SeqCst);
+    assert!(!agents.admitting());
+    agents.stop();
+    assert!(ticket.get_password().is_err());
+    assert!(agents.start(reopened, OWNER, lease).is_err());
+}
+#[test]
+fn shared_identity_never_replaces_a_bound_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.sqlite");
+    let mut identity = Identity::fresh();
+    identity.bind_relay(&path).unwrap();
+    File::create(&path).unwrap();
+    identity.bind_relay(&path).unwrap();
+    identity.id = "0".repeat(64);
+    assert!(identity.bind_relay(&path).is_err());
+    identity.relay_key = None;
+    assert!(identity.bind_relay(&path).is_err());
+}
+
+#[cfg(feature = "relay")]
+#[test]
+fn legacy_hint_only_before_shared_registration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    assert!(!legacy_only(dir));
+    for (name, old) in [
+        ("dotbridge-shared-v1", true),
+        ("dotbridge-relay-v1", true),
+        ("dotway-shared-v1", false),
+    ] {
+        File::create(dir.join(format!(
+            "{}.sqlite",
+            URL_SAFE_NO_PAD.encode(Sha256::digest(name))
+        )))
+        .unwrap();
+        assert_eq!(legacy_only(dir), old);
+    }
+}
+#[cfg(feature = "relay")]
+#[tokio::test]
+async fn replace_unpaired_secret_keeps_device_and_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("legacy.sqlite");
+    let mut i = Identity::fresh();
+    i.bind_relay(&base).unwrap();
+    i.callback = Some(CB.into());
+    let id = i.id.clone();
+    let old = Zeroizing::new(i.secret.clone());
+    let open = |i: &Identity| {
+        i.open(
+            &i.ledger(&base),
+            dotway_cloud::RELAY_ORIGIN,
+            CB,
+            Arc::new(|_| false),
+            Arc::new(Echo),
+        )
+        .unwrap()
+    };
+    assert_eq!(i.ledger(&base), base);
+    let old_cloud = open(&i);
+    assert!(old_cloud.unused_registration().unwrap());
+    assert!(i.replace_secret(&base, |_| Err(STORAGE)).is_err());
+    assert!(i.secret == *old && i.callback.is_some());
+    i.replace_secret(&base, |_| Ok(())).unwrap();
+    assert!(i.secret != *old && i.callback.is_none() && i.id == id && i.ledger(&base) != base);
+    let mut loaded: Identity = serde_json::from_str(&serde_json::to_string(&i).unwrap()).unwrap();
+    loaded.bind_relay(&base).unwrap();
+    assert_eq!(loaded.ledger(&base), i.ledger(&base));
+    assert!(!open(&loaded).authorized().unwrap());
+    assert!(base.exists());
+}
+#[tokio::test]
+async fn relay_binding() {
+    let issuer = "https://dotway.arionkrstic.dev";
+    let resource = format!("{issuer}/mcp");
+    let endpoint = Endpoint::new(issuer, CB).unwrap();
+    assert_eq!(endpoint.resource(), resource);
+    let mut identity = Identity::fresh();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.sqlite");
+    identity.bind_relay(&path).unwrap();
+    let plugin = Plugin::new(issuer, &identity.id).unwrap();
+    assert_eq!(plugin.fields()[1].1, resource);
+    assert_eq!(plugin.fields()[3].1, identity.id);
+    for bad in [
+        "client".into(),
+        "A".repeat(64),
+        "a".repeat(63),
+        "z".repeat(64),
+    ] {
+        assert!(Plugin::new(issuer, &bad).is_none());
+    }
+    for bad in [
+        format!("{issuer}/d/{}", identity.id),
+        format!("{issuer}/"),
+        format!("{issuer}?x"),
+        format!("{issuer}:443"),
+        format!("https://other.dev/d/{}", identity.id),
+    ] {
+        assert!(Endpoint::new(&bad, CB).is_err());
+        assert!(Plugin::new(&bad, &identity.id).is_none());
+    }
+    let cloud = identity
+        .open(&path, issuer, CB, Arc::new(|_| false), Arc::new(Echo))
+        .unwrap();
+    for app in [discovery(issuer), cloud.router()] {
+        let metadata = json_response(
+            app.clone()
+                .oneshot(
+                    Request::get("/.well-known/oauth-authorization-server")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(metadata["issuer"], issuer);
+        assert_eq!(metadata["token_endpoint"], format!("{issuer}/token"));
+        let r = app
+            .oneshot(
+                Request::post("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+        assert_eq!(
+            r.headers()["www-authenticate"].to_str().unwrap(),
+            format!(
+                "Bearer resource_metadata=\"{issuer}/.well-known/oauth-protected-resource/mcp\", scope=\"events:read messages:reply agents:act\""
+            )
+        );
+    }
+}
+
+#[cfg(feature = "relay")]
+#[test]
+#[ignore = "run via node relay/loopback.cjs with an isolated local workerd"]
+fn local_workerd() {
+    let port = std::env::var("DOTWAY_TEST_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    relay_roundtrip(&format!("http://127.0.0.1:{port}"));
+}
+
+#[cfg(feature = "relay")]
+#[test]
+#[ignore = "explicit live relay opt-in, ephemeral identity and ledger only"]
+fn deployed_relay() {
+    if std::env::var("DOTWAY_TEST_LIVE").as_deref() != Ok("1") {
+        return;
+    }
+    relay_roundtrip(dotway_cloud::RELAY_ORIGIN);
+}
+
+#[cfg(feature = "relay")]
+fn relay_roundtrip(http: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loopback.sqlite");
+    let mut identity = Identity::fresh();
+    identity.bind_relay(&path).unwrap();
+    let id = &identity.id;
+    let key = identity.relay_key.as_deref().unwrap();
+    let issuer = dotway_cloud::RELAY_ORIGIN;
+    let ws = http.replacen("http", "ws", 1);
+    let rt = Runtime::new().unwrap();
+    let front = Arc::new(Mutex::new(Front::new()));
+    let app = gateway(front.clone(), Arc::default(), Arc::default());
+    let socket = rt
+        .block_on(relay::connect(&format!("{ws}/d/{id}/connect"), key))
+        .unwrap();
+    let task = rt.spawn(relay::serve(socket, id.clone(), app));
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let (proof, value) = front.lock().unwrap().challenge();
+    if http == issuer {
+        route::probe(issuer, &format!("/d/{id}{proof}"), &value).unwrap();
+    }
+    let (proof, value) = front.lock().unwrap().challenge();
+    let res = client.get(format!("{http}/d/{id}{proof}")).send().unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().unwrap(), value);
+    front.lock().unwrap().router = Some(discovery(issuer));
+    let res = client
+        .post(format!("{http}/mcp"))
+        .body("{}")
+        .send()
+        .unwrap();
+    assert_eq!(res.status(), 401);
+    assert!(
+        res.headers()["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .contains(&dotway_cloud::resource_metadata(issuer))
+    );
+    for (url, field, want) in [
+        (
+            "/.well-known/oauth-authorization-server",
+            "issuer",
+            issuer.to_owned(),
+        ),
+        (
+            "/.well-known/oauth-protected-resource/mcp",
+            "resource",
+            format!("{issuer}/mcp"),
+        ),
+    ] {
+        let r = client.get(format!("{http}{url}")).send().unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&r.text().unwrap()).unwrap()[field],
+            want
+        );
+    }
+    let cb = "https://chatgpt.com/connector_platform_oauth_redirect";
+    let approve = Arc::new(AtomicBool::new(false));
+    let consent = approve.clone();
+    let cloud = identity
+        .open(
+            &path,
+            issuer,
+            cb,
+            Arc::new(move |req| req.scopes == "events:read messages:reply" && consent.load(SeqCst)),
+            Arc::new(Echo),
+        )
+        .unwrap();
+    front.lock().unwrap().router = Some(cloud.router());
+    let verifier = random();
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
+    let authorize = || {
+        let res = client.get(format!("{http}/authorize?response_type=code&client_id={id}&redirect_uri={cb}&state=local%2Btest&resource={issuer}/mcp&scope=events:read%20messages:reply&code_challenge_method=S256&code_challenge={challenge}"))
+            .send().unwrap();
+        assert_eq!(res.status(), 303);
+        let location = Url::parse(res.headers()["location"].to_str().unwrap()).unwrap();
+        assert_eq!(location.as_str().split('?').next().unwrap(), cb);
+        let params = location
+            .query_pairs()
+            .into_owned()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(params["iss"], issuer);
+        assert_eq!(params["state"], "local+test");
+        params
+    };
+    assert_eq!(authorize()["error"], "access_denied");
+    approve.store(true, SeqCst);
+    let approved = authorize();
+    let code = &approved["code"];
+    let token = |req: reqwest::blocking::RequestBuilder| {
+        let res = req
+            .header("content-type", "application/x-www-form-urlencoded")
+            .send()
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let data: Value = serde_json::from_str(&res.text().unwrap()).unwrap();
+        assert_eq!(data["resource"], format!("{issuer}/mcp"));
+        assert_eq!(data["scope"], "events:read messages:reply");
+        let bearer = data["access_token"].as_str().unwrap();
+        let opaque = bearer.strip_prefix(&format!("{id}.")).unwrap();
+        assert_eq!(opaque.len(), 43);
+        let mcp = |value: &str| {
+            client
+                .post(format!("{http}/mcp"))
+                .bearer_auth(value)
+                .header("content-type", "application/json")
+                .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                .send()
+                .unwrap()
+        };
+        assert_eq!(mcp(opaque).status(), 401);
+        assert_eq!(mcp(&format!("{id}.{}", random())).status(), 401);
+        assert_eq!(mcp(bearer).status(), 200);
+        let refresh = data["refresh_token"].as_str().unwrap();
+        assert_eq!(refresh.len(), 43);
+        refresh.to_owned()
+    };
+    let refresh = token(client.post(format!("{http}/token")).body(format!(
+        "grant_type=authorization_code&code={code}&client_id={id}&client_secret={}&redirect_uri={cb}&resource={issuer}/mcp&code_verifier={verifier}", identity.secret
+    )));
+    let rotated = token(
+        client
+            .post(format!("{http}/token"))
+            .basic_auth(id, Some(&identity.secret))
+            .body(format!("grant_type=refresh_token&refresh_token={refresh}")),
+    );
+    assert_ne!(refresh, rotated);
+    task.abort();
+}

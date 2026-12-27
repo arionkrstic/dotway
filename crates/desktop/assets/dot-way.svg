@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-5 -5 562 140" fill="black" fill-rule="evenodd"><title>Dot Way</title>
+<path id="blob-o" transform="translate(96 13) scale(0.89)" d="M60 8 C69 8 76 4 85 11 C94 18 95 29 93 38 C92 42 100 45 100 56 C100 69 92 77 82 80 C76 82 78 90 68 96 C57 103 45 100 38 93 C35 90 34 90 30 91 C14 93 4 78 8 62 C10 56 -2 49 0.6 34 C2 24 9 21 19 20 C26 19 24 10 33 4 C42 -2 52 -1 60 8ZM31 44a6 9.5 0 1 0 12 0a6 9.5 0 1 0 -12 0ZM57 44a6 9.5 0 1 0 12 0a6 9.5 0 1 0 -12 0Z"/>
+<path id="letter-D" transform="translate(0)" stroke="black" stroke-width="5" stroke-linejoin="round" d="M0 0H36C68 0 87 18 87 50S68 100 36 100H0ZM18 16V84H35C57 84 68 73 68 50S57 16 35 16Z"/>
+<path id="letter-t" transform="translate(191)" stroke="black" stroke-width="5" stroke-linejoin="round" d="M12 6H30V25H46V39H30V76Q30 86 40 86L46 85V100Q41 101 34 101Q12 101 12 79V39H0V25H12Z"/>
+<path id="letter-W" transform="translate(267)" stroke="black" stroke-width="5" stroke-linejoin="round" d="M0 0H20L39 76L59 0H78L98 76L117 0H136L108 100H88L68 26L48 100H28Z"/>
+<path id="letter-a" transform="translate(400)" stroke="black" stroke-width="5" stroke-linejoin="round" d="M3 48C5 32 17 23 37 23C58 23 68 32 68 50V100H51L50 91C45 98 36 102 25 102C10 102 0 94 0 80C0 64 12 59 30 56L50 53V50Q50 37 36 37Q22 37 21 48ZM50 65L33 68Q18 70 18 79Q18 89 31 89C42 89 50 82 50 71Z"/>
+<path id="letter-y" transform="translate(476)" stroke="black" stroke-width="5" stroke-linejoin="round" d="M0 25H20L39 80L57 25H76L46 106C40 123 33 130 17 130H8V115H15Q26 115 29 102Z"/>
+</svg>

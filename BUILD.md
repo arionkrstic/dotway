@@ -1,0 +1,16 @@
+# Dot Way implementation contract
+
+Local SSD only. No public endpoints, account changes, live chats, private history or remote publication during development. Use isolated fixtures. Test before implementation. Each round returns commits, passing checks and explicit gaps. One integrator owns workspace, lockfile and packaging.
+
+## Desktop
+Rust with anomalyco/rune (reference fe9b5cfd5409a32d66958d3ecad4645197ae2c75). Study anomalyco/opencode-rune at 015fd9139798e77a7f8a1de9cf5e7d4be256acb8 for spacing, typography, interaction states and spring transitions. Use Dot Way identity, reduced motion, light/dark themes and keyboard support. Verify headless renders and scripted interactions at narrow and normal widths. Native Windows notification area, Linux StatusNotifier (fallback when no tray host), macOS menu bar. Close hides only if recoverable. Disconnect blocks new work. Exit from the tray stops owned processes. Use Rune caption buttons on Windows and no console. Test packaged startup on each OS separately.
+
+## Pairing
+Offer Tailscale Funnel (recommended), Cloudflare Tunnel, custom HTTPS. No router changes. Explain public reachability before enabling. Require explicit consent, never overwrite existing routes, expose only the authenticated plugin and necessary OAuth/discovery routes, never local management or ACP. Verify reachability and ownership. Never infer success from a process start.
+
+Open https://chatgpt.com/plugins. Match current registration labels and order, verify against the real form before release. Show field-by-field paste values including name, HTTPS /mcp URL, OAuth, client ID and client secret. Secret always masked; click or keyboard copies actual value with confirmation only on success. Keep out of debug, accessibility text, logs and screenshots. Use OS credential storage. Clear clipboard after timeout only if still ours. Accept and validate exact registration callback, then confirm OAuth and event subscription separately. Show actionable recovery for expiry and offline state.
+
+## Bridge
+Use https://github.com/uezo/dots-bridge and https://developers.openai.com/plugins/build/mcp-events as protocol references. Separate authenticated Dot tools from unsolicited pushes. Keep a durable local ledger keyed by owner, agent, session and request. Distinguish admission, progress, final reply and independent push. Deduplicate retries and never replay uncertain writes. Replies return to the originating session only. No automatic execution of push text or agent reply loops.
+
+ACP client for approved local agents; capability-gate list/load/history and cancellation. Dot-facing ACP agent adapter for clients; local MCP tools for agents to message Dot and retrieve scoped bridge history. Do not claim native Dot history or independent cloud contexts. Preserve optional Hermes native integration for permitted existing Desktop sessions: distinct list/read/send/create permissions, explicit profile and workspace binding, no hidden or unrelated sessions. Never expose arbitrary RPC or shell commands. Verify denial before dispatch and exactly one allowed round trip in both directions, including restart, stale session and duplicate delivery cases.

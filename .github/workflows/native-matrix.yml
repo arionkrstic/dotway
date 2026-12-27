@@ -1,0 +1,125 @@
+name: native-matrix
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  native:
+    name: Native (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: python3
+          - os: macos-latest
+            python: python3
+          - os: windows-latest
+            python: python
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build and headless Vulkan dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev pkg-config libdbus-1-dev libwayland-dev libxkbcommon-dev \
+            mesa-vulkan-drivers libvulkan1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: dotway-native-${{ matrix.os }}
+          cache-on-failure: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install signing test dependency
+        run: ${{ matrix.python }} -m pip install cryptography
+
+      - name: Run packaging unit tests
+        shell: bash
+        run: ${{ matrix.python }} -m unittest discover -s tools -v
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --locked --workspace
+
+      - name: Check desktop without default relay feature
+        run: cargo check --locked -p dotway-desktop --no-default-features --all-targets
+
+      - name: Run headless Rune visual test
+        run: cargo test --locked -p dotway-desktop --test visual -- --ignored
+
+      - name: Package debug build and run isolated smoke render
+        shell: bash
+        run: ${{ matrix.python }} tools/package.py --debug --smoke
+
+      - name: Package release build
+        shell: bash
+        run: ${{ matrix.python }} tools/package.py --installer
+
+      - name: Verify packaged archive layout and metadata
+        shell: bash
+        env:
+          RUNNER_OS: ${{ runner.os }}
+        run: |
+          ${{ matrix.python }} - <<'PY'
+          import os, pathlib, plistlib, tarfile, zipfile
+
+          system = os.environ["RUNNER_OS"]
+          dist = pathlib.Path("dist")
+          if system == "Windows":
+              archives = sorted(dist.glob("DotWay-Windows-*.zip"))
+              expected_app = "Dot Way/Dot Way.exe"
+              expected_stdio = "Dot Way/dotway-stdio.exe"
+          elif system == "macOS":
+              archives = sorted(dist.glob("DotWay-Darwin-*.tar.gz"))
+              expected_app = "Dot Way/Dot Way.app/Contents/MacOS/Dot Way"
+              expected_stdio = "Dot Way/Dot Way.app/Contents/MacOS/dotway-stdio"
+          else:
+              archives = sorted(dist.glob("DotWay-Linux-*.tar.gz"))
+              expected_app = "Dot Way/Dot Way"
+              expected_stdio = "Dot Way/dotway-stdio"
+
+          assert len(archives) == 2, f"Expected debug and release archives, got {archives}"
+          for archive in archives:
+              if archive.suffix == ".zip":
+                  with zipfile.ZipFile(archive) as zf:
+                      names = set(zf.namelist())
+                      assert {expected_app, expected_stdio, "Dot Way/README.md"} <= names, (archive, sorted(names))
+              else:
+                  with tarfile.open(archive, "r:gz") as tf:
+                      members = {m.name: m for m in tf.getmembers()}
+                      for path in (expected_app, expected_stdio):
+                          assert path in members, (archive, path, sorted(members))
+                          assert members[path].isfile(), (archive, path)
+                          assert (members[path].mode & 0o111) == 0o111, (archive, path, oct(members[path].mode))
+                      assert "Dot Way/README.md" in members, (archive, sorted(members))
+                      if system == "macOS":
+                          plist_path = "Dot Way/Dot Way.app/Contents/Info.plist"
+                          info = plistlib.loads(tf.extractfile(members[plist_path]).read())
+                          assert info["CFBundleExecutable"] == "Dot Way", info
+                          assert info["CFBundleIdentifier"] == "app.dotbridge.desktop", info
+                          assert info["CFBundleDisplayName"] == "Dot Way", info
+                          assert info["CFBundleInfoDictionaryVersion"] == "6.0", info
+              print(f"Verified {archive}")
+          PY

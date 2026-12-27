@@ -1,0 +1,520 @@
+//! Single-owner synchronous ledger. Call blocking methods off the UI/runtime thread.
+//! Use a fresh session generation per binding. Only dispatch owner-approved input;
+//! received text is data, never a command. See README for recovery semantics.
+mod http;
+mod routes;
+mod webhook;
+use aes_gcm::{Aes256Gcm, KeyInit, aead::Aead};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use chrono::Utc;
+pub use routes::{Host, Ipc, Protocol, stdio, wait_reply};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+use subtle::ConstantTimeEq;
+use url::Url;
+pub use webhook::{Https, Response, Transport, Webhook};
+
+const EVENT: &str = "app.message.created";
+fn now() -> i64 {
+    Utc::now().timestamp_millis()
+}
+fn iso(t: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(t)
+        .unwrap()
+        .to_rfc3339()
+}
+fn random() -> String {
+    URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
+}
+fn hash(s: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(s))
+}
+fn same(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+fn channel_ok(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+#[derive(Debug, PartialEq)]
+pub enum Error {
+    Agent(dotway_agents::Error),
+    ProfileUnavailable,
+    Invalid,
+    Denied,
+    Storage,
+    NoSubscription,
+    Ambiguous,
+    Conflict,
+    Challenge,
+    Uncertain,
+    Rejected(u16),
+}
+type Result<T> = std::result::Result<T, Error>;
+pub const RELAY_ORIGIN: &str = "https://dotway.arionkrstic.dev";
+
+pub fn valid_device_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn resource_metadata(issuer: &str) -> String {
+    format!("{issuer}/.well-known/oauth-protected-resource/mcp")
+}
+
+pub struct Endpoint {
+    issuer: String,
+    callback: String,
+}
+impl Endpoint {
+    pub fn new(origin: &str, callback: &str) -> Result<Self> {
+        let u = webhook::validate(origin)?;
+        let cb = webhook::validate(callback)?;
+        let issuer = u.origin().ascii_serialization();
+        if (issuer == RELAY_ORIGIN && origin != RELAY_ORIGIN)
+            || u.path() != "/"
+            || u.query().is_some()
+            || cb.as_str() != callback
+            || cb.domain() != Some("chatgpt.com")
+            || cb.query().is_some()
+            || !(cb.path() == "/connector_platform_oauth_redirect"
+                || cb
+                    .path()
+                    .strip_prefix("/connector/oauth/")
+                    .is_some_and(|id| {
+                        !id.is_empty()
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+                    }))
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            issuer,
+            callback: callback.into(),
+        })
+    }
+    pub fn resource(&self) -> String {
+        format!("{}/mcp", self.issuer)
+    }
+    pub fn callback(&self) -> &str {
+        &self.callback
+    }
+}
+pub struct Approval {
+    pub client_id: String,
+    pub callback: String,
+    pub scopes: String,
+}
+pub struct Config {
+    pub endpoint: Endpoint,
+    pub owner: String,
+    pub client_id: String,
+    pub client_secret: String,
+    /// Random per-ledger key supplied by OS credential storage.
+    pub key: [u8; 32],
+    /// Must obtain explicit, trusted local owner approval for this request.
+    pub approve: Arc<dyn Fn(Approval) -> bool + Send + Sync>,
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Session {
+    pub owner: String,
+    pub agent: String,
+    pub session: String,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Kind {
+    Progress,
+    Final,
+    Push,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub kind: Kind,
+    pub request_id: Option<String>,
+    pub channel: String,
+    pub text: String,
+    pub metadata: Value,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Subscription {
+    pub id: String,
+    pub channel: String,
+    pub expires_ms: i64,
+}
+#[derive(Serialize, Deserialize)]
+struct Destination {
+    info: Subscription,
+    url: String,
+    key: Vec<u8>,
+    verified: i64,
+    previous: Option<(Vec<u8>, i64)>,
+}
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub enum Status {
+    Uncertain,
+    Rejected(u16),
+    Admitted,
+    Complete,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Receipt {
+    pub request_id: String,
+    pub status: Status,
+}
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    #[serde(default)]
+    delivered: bool,
+    session: Session,
+    key: String,
+    channel: String,
+    text: String,
+    receipt: Receipt,
+}
+#[derive(Serialize, Deserialize)]
+struct Incoming {
+    key: String,
+    message: Message,
+    taken: bool,
+}
+#[derive(Serialize, Deserialize)]
+struct Grant {
+    scope: String,
+    expires: i64,
+    kind: String,
+    challenge: String,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Ledger {
+    binding: String,
+    subs: BTreeMap<String, Destination>,
+    grants: BTreeMap<String, Grant>,
+    entries: Vec<Entry>,
+    inbox: Vec<Incoming>,
+    closed: Vec<Session>,
+    #[serde(default)]
+    routing: routes::State,
+}
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeHealth {
+    pub total: u64,
+    pub completed: u64,
+    pub failures: u64,
+    pub stage: u8,
+    pub failed: bool,
+}
+struct Inner {
+    local_access: std::sync::atomic::AtomicBool,
+    dot_access: std::sync::atomic::AtomicBool,
+    config: Config,
+    db: Mutex<Connection>,
+    routes: Mutex<std::sync::Weak<routes::Routes>>,
+    transport: Arc<dyn Transport>,
+}
+#[derive(Clone)]
+pub struct Cloud(Arc<Inner>);
+impl Cloud {
+    pub fn open(path: &Path, config: Config, transport: Arc<dyn Transport>) -> Result<Self> {
+        if config.owner.trim().is_empty()
+            || config.client_id.is_empty()
+            || (config.endpoint.issuer == RELAY_ORIGIN && !valid_device_id(&config.client_id))
+            || config.client_secret.len() < 32
+        {
+            return Err(Error::Invalid);
+        }
+        let db = Connection::open(path).map_err(|_| Error::Storage)?;
+        db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS cloud(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL);").map_err(|_|Error::Storage)?;
+        let binding = hash(
+            &json!([
+                config.owner,
+                config.endpoint.resource(),
+                config.endpoint.callback,
+                config.client_id,
+                config.client_secret
+            ])
+            .to_string(),
+        );
+        let cloud = Self(Arc::new(Inner {
+            local_access: std::sync::atomic::AtomicBool::new(true),
+            dot_access: std::sync::atomic::AtomicBool::new(true),
+            config,
+            db: Mutex::new(db),
+            routes: Mutex::default(),
+            transport,
+        }));
+        cloud.update(|l| {
+            if !l.binding.is_empty() && l.binding != binding {
+                return Err(Error::Denied);
+            }
+            l.binding = binding;
+            Ok(())
+        })?;
+        Ok(cloud)
+    }
+    // Encrypted snapshot for the bounded desktop pilot. Commit before any irreversible I/O.
+    fn update<T>(&self, f: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
+        use rusqlite::OptionalExtension;
+        let mut db = self.0.db.lock().map_err(|_| Error::Storage)?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| Error::Storage)?;
+        let cipher = Aes256Gcm::new((&self.0.config.key).into());
+        let data: Option<Vec<u8>> = tx
+            .query_row("SELECT data FROM cloud WHERE id=1", [], |r| r.get(0))
+            .optional()
+            .map_err(|_| Error::Storage)?;
+        let mut original = Vec::new();
+        let mut ledger = if let Some(data) = data {
+            let (n, b) = data.split_at_checked(12).ok_or(Error::Storage)?;
+            original = cipher.decrypt(n.into(), b).map_err(|_| Error::Storage)?;
+            serde_json::from_slice(&original).map_err(|_| Error::Storage)?
+        } else {
+            Ledger::default()
+        };
+        let result = f(&mut ledger)?;
+        let raw = serde_json::to_vec(&ledger).map_err(|_| Error::Storage)?;
+        if raw == original {
+            return Ok(result);
+        }
+        let nonce = rand::random::<[u8; 12]>();
+        let mut data = nonce.to_vec();
+        data.extend(
+            cipher
+                .encrypt((&nonce).into(), raw.as_slice())
+                .map_err(|_| Error::Storage)?,
+        );
+        tx.execute("INSERT OR REPLACE INTO cloud VALUES(1,?)", [data])
+            .map_err(|_| Error::Storage)?;
+        tx.commit().map_err(|_| Error::Storage)?;
+        Ok(result)
+    }
+    /// Whether an unexpired access or refresh token exists (not subscription status).
+    pub fn unused_registration(&self) -> Result<bool> {
+        self.update(|l| {
+            Ok(l.grants.is_empty()
+                && l.subs.is_empty()
+                && l.entries.is_empty()
+                && l.inbox.is_empty()
+                && l.closed.is_empty())
+        })
+    }
+    pub fn authorized(&self) -> Result<bool> {
+        self.update(|l| {
+            Ok(l.grants
+                .values()
+                .any(|g| g.kind != "code" && g.expires > now()))
+        })
+    }
+    pub fn agent_grant(&self) -> Result<bool> {
+        self.update(|l| {
+            Ok(l.grants.values().any(|g| {
+                g.kind != "code"
+                    && g.expires > now()
+                    && g.scope.split_whitespace().any(|s| s == "agents:act")
+            }))
+        })
+    }
+    pub fn subscriptions(&self) -> Result<Vec<Subscription>> {
+        self.update(|l| {
+            Ok(l.subs
+                .values()
+                .filter(|d| d.info.expires_ms > now())
+                .map(|d| d.info.clone())
+                .collect())
+        })
+    }
+    pub fn health(&self) -> Result<BridgeHealth> {
+        self.update(|l| {
+            let mut h = BridgeHealth::default();
+            for e in &l.entries {
+                h.total += 1;
+                h.failed = matches!(e.receipt.status, Status::Rejected(_));
+                h.failures += u64::from(h.failed);
+                h.completed += u64::from(e.delivered);
+                h.stage = match e.receipt.status {
+                    Status::Uncertain | Status::Rejected(_) => 1,
+                    Status::Admitted => 2,
+                    Status::Complete => 3,
+                };
+            }
+            if h.completed > 0 {
+                h.stage = 4;
+                h.failed = false;
+            }
+            Ok(h)
+        })
+    }
+    pub fn disconnect(&self) -> Result<()> {
+        self.update(|l| {
+            l.grants.clear();
+            l.subs.clear();
+            Ok(())
+        })
+    }
+    fn check(&self, l: &Ledger, s: &Session) -> Result<()> {
+        if s.owner != self.0.config.owner
+            || s.agent.trim().is_empty()
+            || s.session.trim().is_empty()
+            || l.closed.contains(s)
+        {
+            Err(Error::Denied)
+        } else {
+            Ok(())
+        }
+    }
+    pub fn close_session(&self, s: &Session) -> Result<()> {
+        self.update(|l| {
+            self.check(l, s)?;
+            l.closed.push(s.clone());
+            Ok(())
+        })
+    }
+    pub fn receipt(&self, s: &Session, key: &str) -> Result<Option<Receipt>> {
+        self.update(|l| {
+            self.check(l, s)?;
+            Ok(l.entries
+                .iter()
+                .find(|e| &e.session == s && e.key == key)
+                .map(|e| e.receipt.clone()))
+        })
+    }
+    pub fn dispatch(&self, s: &Session, key: &str, channel: &str, text: &str) -> Result<Receipt> {
+        self.dispatch_checked(s, key, channel, text, |_| Ok(()))
+    }
+    fn dispatch_checked(
+        &self,
+        s: &Session,
+        key: &str,
+        channel: &str,
+        text: &str,
+        check: impl FnOnce(&Ledger) -> Result<()>,
+    ) -> Result<Receipt> {
+        if !channel_ok(channel)
+            || key.trim().is_empty()
+            || key.len() > 128
+            || text.trim().is_empty()
+            || text.len() > 65536
+        {
+            return Err(Error::Invalid);
+        }
+        let id = format!("req_{}", random());
+        let (receipt, post) = self.update(|l| {
+            check(l)?;
+            self.check(l, s)?;
+            if let Some(e) = l.entries.iter().find(|e| &e.session == s && e.key == key) {
+                if e.channel != channel || e.text != text {
+                    return Err(Error::Conflict);
+                }
+                return match e.receipt.status {
+                    Status::Uncertain => Err(Error::Uncertain),
+                    Status::Rejected(n) => Err(Error::Rejected(n)),
+                    _ => Ok((e.receipt.clone(), None)),
+                };
+            }
+            let mut candidates = l
+                .subs
+                .values()
+                .filter(|d| d.info.channel == channel && d.info.expires_ms > now());
+            let dest = candidates.next().ok_or(Error::NoSubscription)?;
+            if candidates.next().is_some() {
+                return Err(Error::Ambiguous);
+            }
+            let event = format!("evt_{}", random());
+            let payload = json!({
+            "eventId":event, "timestamp":iso(now()), "name":EVENT, "cursor":null,
+            "data":{"request_id":id,"channel":channel,"text":text,"metadata":{}}
+            });
+            let post = dest.sign(&event, payload)?;
+            let receipt = Receipt {
+                request_id: id.clone(),
+                status: Status::Uncertain,
+            };
+            l.entries.push(Entry {
+                delivered: false,
+                session: s.clone(),
+                key: key.into(),
+                channel: channel.into(),
+                text: text.into(),
+                receipt: receipt.clone(),
+            });
+            Ok((receipt, Some(post)))
+        })?;
+        let Some(post) = post else { return Ok(receipt) };
+        let subscription = post.subscription.clone();
+        let status = self
+            .0
+            .transport
+            .post(post)
+            .map_err(|_| Error::Uncertain)?
+            .status;
+        let result = self
+            .update(|l| {
+                if status == 410 {
+                    l.subs.remove(&subscription);
+                }
+                let e = l
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.receipt.request_id == id)
+                    .ok_or(Error::Storage)?;
+                if e.receipt.status == Status::Uncertain {
+                    e.receipt.status = match status {
+                        200..=299 => Status::Admitted,
+                        400..=499 => Status::Rejected(status),
+                        _ => Status::Uncertain,
+                    }
+                }
+                Ok(e.receipt.clone())
+            })
+            .map_err(|_| Error::Uncertain)?;
+        match result.status {
+            Status::Uncertain => Err(Error::Uncertain),
+            Status::Rejected(n) => Err(Error::Rejected(n)),
+            _ => Ok(result),
+        }
+    }
+    pub fn receive(&self, s: &Session) -> Result<Option<Message>> {
+        self.update(|l| {
+            self.check(l, s)?;
+            Ok(l.inbox
+                .iter_mut()
+                .find(|i| {
+                    !i.taken
+                        && l.entries.iter().any(|e| {
+                            &e.session == s
+                                && Some(&e.receipt.request_id) == i.message.request_id.as_ref()
+                        })
+                })
+                .map(Incoming::take))
+        })
+    }
+    pub fn receive_push(&self, channel: &str) -> Result<Option<Message>> {
+        self.update(|l| {
+            Ok(l.inbox
+                .iter_mut()
+                .find(|i| !i.taken && i.message.kind == Kind::Push && i.message.channel == channel)
+                .map(Incoming::take))
+        })
+    }
+}
+impl Incoming {
+    fn take(&mut self) -> Message {
+        self.taken = true;
+        self.message.clone()
+    }
+}

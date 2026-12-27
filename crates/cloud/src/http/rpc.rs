@@ -1,0 +1,367 @@
+use super::*;
+fn schema(props: Value, required: &[&str]) -> Value {
+    json!({"type":"object","properties":props,"required":required,"additionalProperties":false})
+}
+fn catalog() -> Value {
+    let string = json!({"type":"string","minLength":1});
+    let mut tools = vec![];
+    for (name, description, props, required) in [
+        (
+            "reply_to_app",
+            "Send one final reply to the original request.",
+            json!({"request_id":string,"text":string}),
+            vec!["request_id", "text"],
+        ),
+        (
+            "report_progress",
+            "Send non-final progress with a stable key per update.",
+            json!({"request_id":string,"text":string,"idempotency_key":string}),
+            vec!["request_id", "text", "idempotency_key"],
+        ),
+        (
+            "send_to_app",
+            "Send an owner-authorized independent message, never a correlated reply.",
+            json!({"channel":string,"text":string,"idempotency_key":string,"metadata":{"type":"object"}}),
+            vec!["text", "idempotency_key"],
+        ),
+    ] {
+        let schemes = json!([{"type":"oauth2","scopes":["messages:reply"]}]);
+        tools.push(json!({"name":name,"description":description,"inputSchema":schema(props,&required),"securitySchemes":schemes,"_meta":{"securitySchemes":schemes}}))
+    }
+    json!({"tools":tools})
+}
+fn events() -> Value {
+    let string = json!({"type":"string"});
+    json!({"events":[{"name":EVENT,"description":"New application message for a channel.","delivery":["webhook"],
+ "inputSchema":schema(json!({"channel":{"type":"string","default":"default","pattern":"^[a-zA-Z0-9_.-]{1,128}$"}}),&[]),
+ "payloadSchema":schema(json!({"request_id":string,"channel":string,"text":string,"metadata":{"type":"object"}}),&["request_id","channel","text","metadata"])}]})
+}
+fn field<'a>(v: &'a Value, k: &str, max: usize) -> Result<&'a str> {
+    v[k].as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= max)
+        .ok_or(Error::Invalid)
+}
+impl Ledger {
+    fn call(&mut self, p: &Value) -> Result<Value> {
+        let a = &p["arguments"];
+        let (kind, allowed) = match p["name"].as_str() {
+            Some("reply_to_app") => (Kind::Final, &["request_id", "text"][..]),
+            Some("report_progress") => (
+                Kind::Progress,
+                &["request_id", "text", "idempotency_key"][..],
+            ),
+            Some("send_to_app") => (
+                Kind::Push,
+                &["text", "channel", "metadata", "idempotency_key"][..],
+            ),
+            _ => return Err(Error::Invalid),
+        };
+        if !a
+            .as_object()
+            .is_some_and(|o| o.keys().all(|k| allowed.contains(&k.as_str())))
+        {
+            return Err(Error::Invalid);
+        }
+        let text = field(a, "text", 65536)?;
+        let key = if kind == Kind::Final {
+            ""
+        } else {
+            field(a, "idempotency_key", 128)?
+        };
+        let metadata = a.get("metadata").cloned().unwrap_or(json!({}));
+        if !metadata.is_object() {
+            return Err(Error::Invalid);
+        }
+        let mut entry = None;
+        let (request_id, channel) = if kind == Kind::Push {
+            let ch = a
+                .get("channel")
+                .map_or(Some("default"), Value::as_str)
+                .filter(|s| channel_ok(s))
+                .ok_or(Error::Invalid)?;
+            (None, ch.to_string())
+        } else {
+            let id = field(a, "request_id", 128)?;
+            let e = self
+                .entries
+                .iter_mut()
+                .find(|e| e.receipt.request_id == id)
+                .ok_or(Error::Invalid)?;
+            if self.closed.contains(&e.session) || matches!(e.receipt.status, Status::Rejected(_)) {
+                return Err(Error::Conflict);
+            }
+            let ch = e.channel.clone();
+            entry = Some(e);
+            (Some(id.to_owned()), ch)
+        };
+        let success = json!({"content":[{"type":"text","text":"Accepted"}],"structuredContent":{"accepted":true,"request_id":request_id},"isError":false});
+        if let Some(i) = self.inbox.iter().find(|i| {
+            i.message.kind == kind
+                && i.key == key
+                && i.message.request_id == request_id
+                && i.message.channel == channel
+        }) {
+            return if i.message.text == text && i.message.metadata == metadata {
+                Ok(success)
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        if let Some(e) = entry {
+            if e.receipt.status == Status::Complete {
+                return Err(Error::Conflict);
+            }
+            e.receipt.status = if kind == Kind::Final {
+                Status::Complete
+            } else {
+                Status::Admitted
+            };
+        }
+        self.inbox.push(Incoming {
+            key: key.into(),
+            taken: false,
+            message: Message {
+                kind,
+                request_id,
+                channel,
+                text: text.into(),
+                metadata,
+            },
+        });
+        Ok(success)
+    }
+}
+impl Cloud {
+    pub(super) fn rpc(&self, t: &str, v: Value) -> Result<Option<Value>> {
+        let method = v["method"].as_str().unwrap_or("");
+        let name = v["params"]["name"].as_str().unwrap_or("");
+        let agent = name.starts_with("agent_");
+        let scope = match method {
+            "tools/call" if agent => "agents:act",
+            "tools/call" => "messages:reply",
+            m if m.starts_with("events/") => "events:read",
+            _ => "",
+        };
+        self.update(|l| l.access(t, scope))?;
+        let id = &v["id"];
+        let p = &v["params"];
+        let fail = |code: i32, message: &str| {
+            Ok(Some(
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}),
+            ))
+        };
+        if v["jsonrpc"] != "2.0"
+            || method.is_empty()
+            || v.get("params").is_some_and(|p| !p.is_object())
+        {
+            return fail(-32600, "Invalid request");
+        }
+        if v.get("id").is_none() {
+            return Ok(None);
+        }
+        if !id.is_string() && !id.is_i64() && !id.is_u64() {
+            return fail(-32600, "Invalid id");
+        }
+        let result = match method {
+            "initialize" => {
+                let version = match p["protocolVersion"].as_str() {
+                    Some(s @ ("2025-03-26" | "2025-06-18" | "2025-11-25")) => s,
+                    _ => "2025-11-25",
+                };
+                Ok(
+                    json!({"protocolVersion":version,"capabilities":{"events":{},"tools":{}},"serverInfo":{"name":"dotway-cloud","version":env!("CARGO_PKG_VERSION")}}),
+                )
+            }
+            "ping" => Ok(json!({})),
+            "events/list" => Ok(events()),
+            "tools/list" => {
+                let mut result = catalog();
+                routes::catalog(&mut result)?;
+                Ok(result)
+            }
+            "tools/call" if agent => routes::action(self, t, p),
+            "events/subscribe" | "events/unsubscribe" => {
+                self.subscribe(p, method == "events/unsubscribe", t)
+            }
+            "tools/call" => self.update(|l| {
+                l.access(t, scope)?;
+                l.call(p)
+            }),
+            _ => return fail(-32601, "Method not found"),
+        };
+        match result {
+            Ok(r) => Ok(Some(json!({"jsonrpc":"2.0","id":id,"result":r}))),
+            Err(Error::Challenge) => Ok(Some(
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32015,"message":"CallbackEndpointError","data":{"reason":"challenge_failed",
+                    "hint":"Check webhook reachability. Return HTTP 2xx promptly with the unchanged challenge in the JSON challenge field."}}}),
+            )),
+            Err(Error::ProfileUnavailable) => fail(
+                -32019,
+                "Agent profile unavailable. Check agent_profiles for enabled profiles.",
+            ),
+            Err(Error::Agent(error)) => {
+                use dotway_agents::Error as E;
+                let (code, message) = match error {
+                    E::Denied => (
+                        -32010,
+                        "Access to this agent operation or session is not allowed.",
+                    ),
+                    E::Unsupported => (-32011, "The agent does not support this operation."),
+                    E::Stale => (-32012, "The session is no longer active."),
+                    E::Busy => (
+                        -32013,
+                        "The agent is busy. Wait for the current operation to finish.",
+                    ),
+                    E::Timeout => (
+                        -32014,
+                        "The agent timed out. Check the session before retrying.",
+                    ),
+                    E::Disconnected => (
+                        -32016,
+                        "The agent disconnected. Check the session before retrying.",
+                    ),
+                    E::Remote => (-32017, "The agent reported an error."),
+                    E::Invalid => (
+                        -32018,
+                        "The agent configuration or protocol data is invalid.",
+                    ),
+                    E::Duplicate => (-32000, "This request was already submitted."),
+                };
+                fail(code, message)
+            }
+            Err(Error::Storage) => fail(-32603, "Storage unavailable"),
+            Err(Error::Denied) => Err(Error::Denied),
+            Err(Error::Conflict) if method == "tools/call" && !agent => fail(
+                -32000,
+                if name == "send_to_app" {
+                    "This channel already used that idempotency_key. Retry only with the original text and metadata."
+                } else {
+                    "The request is closed or the update conflicts with an earlier one. Check request_id. Do not retry closed requests or change the original payload on retry."
+                },
+            ),
+            Err(Error::Conflict) => fail(-32000, "Request closed or idempotency conflict"),
+            Err(Error::Invalid) if method == "tools/call" && !agent => fail(
+                -32602,
+                match name {
+                    "reply_to_app" => {
+                        "Provide the original request_id and nonblank text (up to 65536 bytes). Omit extra fields."
+                    }
+                    "report_progress" => {
+                        "Provide the original request_id, nonblank text (up to 65536 bytes) and a stable idempotency_key (1–128 bytes) per update."
+                    }
+                    "send_to_app" => {
+                        "Provide nonblank text (up to 65536 bytes) and idempotency_key (1–128 bytes). Optional channel must match [A-Za-z0-9_.-]{1,128}; metadata must be an object."
+                    }
+                    _ => "Unknown or missing tool name. Use tools/list to check available tools.",
+                },
+            ),
+            Err(Error::Invalid) if matches!(method, "events/subscribe" | "events/unsubscribe") => {
+                let common = "Use app.message.created, delivery.mode webhook and an HTTPS delivery.url. Omit cursor. Only arguments.channel ([A-Za-z0-9_.-]{1,128}) is supported.";
+                if method == "events/subscribe" {
+                    fail(
+                        -32602,
+                        &format!(
+                            "{common} Supply delivery.secret as whsec_ followed by the base64 encoding of 24–64 bytes. If set, ttlMs must be a positive integer."
+                        ),
+                    )
+                } else {
+                    fail(-32602, common)
+                }
+            }
+            Err(_) => fail(-32602, "Invalid parameters"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Offline;
+    impl Transport for Offline {
+        fn post(&self, _: Webhook) -> Result<crate::Response> {
+            Err(Error::Uncertain)
+        }
+    }
+
+    fn fixture(scope: &str) -> Cloud {
+        let config = Config {
+            endpoint: Endpoint::new(
+                "https://bridge.example",
+                "https://chatgpt.com/connector_platform_oauth_redirect",
+            )
+            .unwrap(),
+            owner: "test".into(),
+            client_id: "fixture".into(),
+            client_secret: "x".repeat(32),
+            key: [1; 32],
+            approve: Arc::new(|_| false),
+        };
+        let cloud = Cloud::open(Path::new(":memory:"), config, Arc::new(Offline)).unwrap();
+        cloud
+            .update(|l| {
+                l.grant("fixture", "access", scope, 60000, String::new());
+                Ok(())
+            })
+            .unwrap();
+        cloud
+    }
+
+    fn request(method: &str, params: Value) -> Value {
+        json!({"jsonrpc":"2.0","id":7,"method":method,"params":params})
+    }
+
+    #[test]
+    fn messaging_hints_preserve_codes_and_scope_checks() {
+        let cloud = fixture("messages:reply");
+        let call = |args: Value| {
+            let p = json!({"name":"send_to_app","arguments":args});
+            cloud
+                .rpc("fixture", request("tools/call", p))
+                .unwrap()
+                .unwrap()
+        };
+        let bad = call(json!({"text":"private-body"}));
+        assert_eq!(bad["id"], 7);
+        assert_eq!(bad["error"]["code"], -32602);
+        let hint = bad["error"]["message"].as_str().unwrap();
+        assert!(hint.contains("idempotency_key"));
+        assert!(!bad.to_string().contains("private-body"));
+        let accepted = call(json!({"text":"first","idempotency_key":"k"}));
+        assert_eq!(accepted["result"]["isError"], false);
+        let conflict = call(json!({"text":"changed","idempotency_key":"k"}));
+        assert_eq!(conflict["error"]["code"], -32000);
+        let hint = conflict["error"]["message"].as_str().unwrap();
+        assert!(hint.contains("original"));
+        assert_eq!(
+            cloud.rpc("fixture", request("events/subscribe", json!({}))),
+            Err(Error::Denied)
+        );
+    }
+
+    #[test]
+    fn subscription_hints_do_not_echo_delivery_data() {
+        let cloud = fixture("events:read");
+        let mut p = json!({"name":EVENT,"delivery":{"mode":"webhook",
+            "url":"https://callback.example/private-path","secret":"bad-secret"}});
+        let subscribe = |p| {
+            cloud
+                .rpc("fixture", request("events/subscribe", p))
+                .unwrap()
+                .unwrap()
+        };
+        let bad = subscribe(p.clone());
+        assert_eq!(bad["error"]["code"], -32602);
+        let hint = bad["error"]["message"].as_str().unwrap();
+        assert!(hint.contains("delivery.secret"));
+        assert!(!bad.to_string().contains("bad-secret"));
+        p["delivery"]["secret"] = json!(format!("whsec_{}", STANDARD.encode([2; 32])));
+        let failed = subscribe(p);
+        assert_eq!(failed["error"]["code"], -32015);
+        assert_eq!(failed["error"]["message"], "CallbackEndpointError");
+        assert_eq!(failed["error"]["data"]["reason"], "challenge_failed");
+        let hint = failed["error"]["data"]["hint"].as_str().unwrap();
+        assert!(hint.contains("challenge"));
+        assert!(!failed.to_string().contains("private-path"));
+    }
+}

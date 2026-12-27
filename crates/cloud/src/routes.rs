@@ -1,0 +1,711 @@
+//! Explicit local policy and the authenticated Cloud ↔ ACP boundary.
+use super::*;
+use dotway_agents as a;
+use std::{
+    collections::BTreeSet,
+    path::PathBuf,
+    sync::{
+        Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+mod ipc;
+mod native;
+mod search;
+mod semantic;
+pub use ipc::{Ipc, Protocol, stdio, wait_reply};
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct State {
+    paused: bool,
+    revoked: BTreeSet<String>,
+    pins: BTreeMap<String, String>,
+    claims: BTreeSet<String>,
+    #[serde(default)]
+    local_sessions: BTreeSet<String>,
+    created: BTreeMap<String, BTreeSet<String>>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    owner: String,
+    profiles: Vec<Policy>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    id: String,
+    workspace: PathBuf,
+    program: Option<PathBuf>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    sessions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_history: Option<bool>,
+    #[serde(default)]
+    agent: a::Permissions,
+    #[serde(default)]
+    dot: a::Permissions,
+    channel: Option<String>,
+}
+struct Active {
+    session: String,
+    request: String,
+    cancel: Arc<AtomicBool>,
+}
+struct Profile {
+    gate: Arc<dyn Fn() -> bool + Send + Sync>,
+    native: bool,
+    desktop: bool,
+    policy: Policy,
+    binding: a::Binding,
+    stop: Arc<AtomicBool>,
+    client: Mutex<Option<a::Client<'static>>>,
+    active: Mutex<Option<Active>>,
+}
+impl Profile {
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut c) = self.client.try_lock() {
+            c.take();
+        }
+    }
+    fn check(&self, l: &Ledger) -> Result<()> {
+        if !(self.gate)()
+            || (self.desktop
+                && (!l
+                    .grants
+                    .values()
+                    .any(|g| g.kind != "code" && g.expires > now())
+                    || !l.subs.values().any(|s| {
+                        s.info.expires_ms > now()
+                            && self
+                                .policy
+                                .channel
+                                .as_ref()
+                                .is_none_or(|ch| ch == &s.info.channel)
+                    })))
+            || self.stop.load(Ordering::Acquire)
+            || l.routing.paused
+            || l.routing.revoked.contains(&self.policy.id)
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    fn allows(&self, name: &str) -> bool {
+        let p = self.policy.agent;
+        p.launch
+            && match name {
+                "agent_list" | "agent_find" | "agent_session" => p.list,
+                "agent_profile" => p.list || p.history || p.create || p.send,
+                "agent_read" | "agent_search" | "agent_semantic_search" => p.load && p.history,
+                "agent_new" => p.create,
+                "agent_send" => p.send,
+                "agent_cancel" => p.cancel && p.send,
+                _ => false,
+            }
+    }
+}
+pub(super) struct Routes {
+    profiles: BTreeMap<String, Arc<Profile>>,
+}
+/// Keep alive for the desktop lifetime. Dropping invalidates the local listeners.
+pub struct Host {
+    cloud: Cloud,
+    routes: Arc<Routes>,
+}
+impl Drop for Host {
+    fn drop(&mut self) {
+        for p in self.routes.profiles.values() {
+            p.stop()
+        }
+    }
+}
+impl Cloud {
+    /// Attach one trusted owner-supplied absolute config file. Never accept a path from MCP.
+    pub fn set_local_access(&self, on: bool) {
+        self.0.local_access.store(on, Ordering::SeqCst);
+    }
+    pub fn set_dot_access(&self, allow: bool) {
+        self.0.dot_access.store(allow, Ordering::SeqCst);
+    }
+    pub fn routes(&self, path: &Path) -> Result<Host> {
+        if !path.is_absolute() {
+            return Err(Error::Invalid);
+        }
+        self.attach(
+            &std::fs::read(path).map_err(|_| Error::Storage)?,
+            false,
+            Arc::new(|| true),
+            None,
+            None,
+        )
+    }
+    pub fn desktop_routes(
+        &self,
+        policy: &[u8],
+        gate: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Host> {
+        self.attach(policy, true, gate, None, None)
+    }
+    /// Only for the generated desktop policy. Custom policies use desktop_routes.
+    pub fn desktop_routes_with_prompts(
+        &self,
+        policy: &[u8],
+        gate: Arc<dyn Fn() -> bool + Send + Sync>,
+        consent: Arc<AtomicBool>,
+    ) -> Result<Host> {
+        self.attach(policy, true, gate, Some(consent), None)
+    }
+    pub fn desktop_routes_with_consent(
+        &self,
+        policy: &[u8],
+        gate: Arc<dyn Fn() -> bool + Send + Sync>,
+        prompts: Arc<AtomicBool>,
+        chats: Arc<AtomicBool>,
+    ) -> Result<Host> {
+        self.attach(policy, true, gate, Some(prompts), Some(chats))
+    }
+    fn attach(
+        &self,
+        policy: &[u8],
+        desktop: bool,
+        gate: Arc<dyn Fn() -> bool + Send + Sync>,
+        prompt_consent: Option<Arc<AtomicBool>>,
+        chat_consent: Option<Arc<AtomicBool>>,
+    ) -> Result<Host> {
+        let file: File = serde_json::from_slice(policy).map_err(|_| Error::Invalid)?;
+        if file.owner != self.0.config.owner {
+            return Err(Error::Denied);
+        }
+        let mut guard = self.0.routes.lock().map_err(|_| Error::Storage)?;
+        if guard.upgrade().is_some() {
+            return Err(Error::Conflict);
+        }
+        let mut profiles = BTreeMap::new();
+        for policy in file.profiles {
+            let id = policy.id.clone();
+            if !channel_ok(&id)
+                || profiles.contains_key(&id)
+                || !policy.workspace.is_absolute()
+                || !policy.workspace.is_dir()
+                || policy.agent.launch
+                    && !policy
+                        .program
+                        .as_ref()
+                        .is_some_and(|v| v.is_absolute() && v.is_file())
+                || policy.channel.as_ref().is_some_and(|v| !channel_ok(v))
+                || policy.sessions.iter().any(|s| !valid(s))
+            {
+                return Err(Error::Invalid);
+            }
+            let binding = a::Binding {
+                owner: file.owner.clone(),
+                agent: id.clone(),
+                cwd: policy.workspace.clone(),
+            };
+            let native = id == "hermes-desktop" && chat_consent.is_some();
+            if native
+                && (policy.agent.send
+                    || policy.agent.create
+                    || policy.agent.cancel
+                    || !policy.sessions.is_empty()
+                    || !policy.args.is_empty()
+                    || policy.workspace_history != Some(true))
+            {
+                return Err(Error::Denied);
+            }
+            let profile_gate: Arc<dyn Fn() -> bool + Send + Sync> = if let Some(consent) =
+                chat_consent
+                    .clone()
+                    .filter(|_| native)
+                    .or_else(|| prompt_consent.clone().filter(|_| id == "hermes-prompts"))
+            {
+                let base = gate.clone();
+                Arc::new(move || base() && consent.load(Ordering::SeqCst))
+            } else {
+                gate.clone()
+            };
+            profiles.insert(
+                id,
+                Arc::new(Profile {
+                    gate: profile_gate,
+                    native,
+                    desktop,
+                    policy,
+                    binding,
+                    stop: Arc::default(),
+                    client: Mutex::default(),
+                    active: Mutex::default(),
+                }),
+            );
+        }
+        self.update(|l| {
+            for (id, p) in &profiles {
+                let digest = hash(&serde_json::to_string(&p.policy).map_err(|_| Error::Invalid)?);
+                if l.routing
+                    .pins
+                    .insert(id.clone(), digest.clone())
+                    .is_some_and(|old| old != digest)
+                {
+                    return Err(Error::Conflict);
+                }
+            }
+            Ok(())
+        })?;
+        let routes = Arc::new(Routes { profiles });
+        *guard = Arc::downgrade(&routes);
+        Ok(Host {
+            cloud: self.clone(),
+            routes,
+        })
+    }
+}
+impl Host {
+    pub fn pause(&self, paused: bool) -> Result<()> {
+        self.cloud.update(|l| {
+            l.routing.paused = paused;
+            Ok(())
+        })
+    }
+    /// Permanent for this profile generation, including after restart.
+    pub fn revoke(&self, id: &str) -> Result<()> {
+        let p = self.routes.profiles.get(id).ok_or(Error::Invalid)?;
+        p.stop();
+        self.cloud.update(|l| {
+            l.routing.revoked.insert(id.into());
+            Ok(())
+        })
+    }
+}
+fn valid(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
+}
+struct Claims {
+    cloud: Cloud,
+    profile: Weak<Profile>,
+}
+impl a::Ledger for Claims {
+    fn claim(&self, k: a::Key) -> a::Result<()> {
+        let p = self.profile.upgrade().ok_or(a::Error::Denied)?;
+        if k.direction == a::Direction::ToDot && k.request.len() > 128 {
+            return Err(a::Error::Invalid);
+        }
+        if k.scope.binding != p.binding {
+            return Err(a::Error::Denied);
+        }
+        let key = hash(
+            &json!([
+                p.policy.id,
+                k.scope.session,
+                k.direction == a::Direction::ToDot,
+                k.request
+            ])
+            .to_string(),
+        );
+        self.cloud
+            .update(|l| {
+                p.check(l)?;
+                if !l.routing.claims.insert(key) {
+                    return Err(Error::Conflict);
+                }
+                Ok(())
+            })
+            .map_err(|e| {
+                if e == Error::Conflict {
+                    a::Error::Duplicate
+                } else {
+                    a::Error::Denied
+                }
+            })
+    }
+}
+const ACTIONS: [(&str, &str, &[&str]); 10] = [
+    (
+        "agent_profile",
+        "Show approved profile capabilities without launching the agent.",
+        &[],
+    ),
+    (
+        "agent_search",
+        "Search approved chats for literal text. Optionally pass a session ID to search only that chat.",
+        &["query"],
+    ),
+    (
+        "agent_semantic_search",
+        "Rank related passages locally across approved chats, or limit to one session ID. Check truncated before concluding no match.",
+        &["query"],
+    ),
+    (
+        "agent_list",
+        "List approved ACP sessions with IDs, titles and dates. Use hermes-desktop for default Hermes app chats and hermes for ACP.",
+        &[],
+    ),
+    (
+        "agent_find",
+        "Search approved session titles and IDs. Use agent_search for message text.",
+        &["query"],
+    ),
+    (
+        "agent_session",
+        "Get metadata for an approved session by exact ID without loading history.",
+        &["session"],
+    ),
+    (
+        "agent_read",
+        "Load an approved session and read its history.",
+        &["session"],
+    ),
+    (
+        "agent_new",
+        "Create a local session. Reuse request on retry.",
+        &["request"],
+    ),
+    (
+        "agent_send",
+        "Prompt an approved session. Existing sessions resume automatically when loading history is allowed. Reuse request on retry.",
+        &["session", "request", "text"],
+    ),
+    (
+        "agent_cancel",
+        "Request cancellation of the matching active prompt.",
+        &["session", "request"],
+    ),
+];
+pub(super) fn catalog(result: &mut Value) -> Result<()> {
+    // Discovery can be cached before subscription. Schemas do not grant access.
+    let tools = result["tools"].as_array_mut().ok_or(Error::Invalid)?;
+    let schemes = json!([{"type":"oauth2","scopes":["agents:act"]}]);
+    tools.push(json!({"name":"agent_profiles","description":"List enabled ACP profile IDs. Ask the user to enable agent access in Dot Way Settings if none are available.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"securitySchemes":schemes,"_meta":{"securitySchemes":schemes}}));
+    for (name, description, fields) in ACTIONS {
+        let mut props = json!({"profile":{"type":"string","description":"Use an enabled ID from agent_profiles. Check agent_profile for allowed actions."}});
+        if matches!(name, "agent_list" | "agent_find" | "agent_read") {
+            props["page"] = json!({"type":"integer","minimum":0,"description":"Repeat with nextPage from the previous result until absent."});
+        }
+        if is_search(name) {
+            props["session"] = json!({"type":"string","minLength":1});
+        }
+        let mut required = vec!["profile"];
+        for field in fields {
+            props[*field] = json!({"type":"string","minLength":1});
+            required.push(field);
+        }
+        tools.push(json!({
+                "name":name,"description":description,
+                "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},
+                "securitySchemes":schemes,"_meta":{"securitySchemes":schemes}
+            }));
+    }
+    Ok(())
+}
+fn is_search(name: &str) -> bool {
+    matches!(name, "agent_search" | "agent_semantic_search")
+}
+pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
+    let name = params["name"].as_str().ok_or(Error::Invalid)?;
+    if name == "agent_profiles" {
+        if !params["arguments"]
+            .as_object()
+            .is_some_and(|a| a.is_empty())
+        {
+            return Err(Error::Invalid);
+        }
+        let routes = c.0.routes.lock().map_err(|_| Error::Storage)?.upgrade();
+        return c.update(|ledger| {
+            ledger.access(token,"agents:act")?;
+            let enabled=c.0.dot_access.load(Ordering::SeqCst);
+            let ids:Vec<_>=routes.iter().flat_map(|r|r.profiles.values()).filter(|p|enabled && p.allows("agent_profile") && p.check(ledger).is_ok()).map(|p|&p.policy.id).collect();
+            let data=json!({"profiles":ids});
+            Ok(json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data,"isError":false}))
+        });
+    }
+    let (_, _, fields) = ACTIONS.iter().find(|a| a.0 == name).ok_or(Error::Invalid)?;
+    let args = &params["arguments"];
+    let page = match args.get("page") {
+        None => 0,
+        Some(v) if matches!(name, "agent_list" | "agent_find" | "agent_read") => {
+            v.as_u64().ok_or(Error::Invalid)?
+        }
+        _ => return Err(Error::Invalid),
+    };
+    let scoped = is_search(name) && args.get("session").is_some();
+    if scoped && !args["session"].as_str().is_some_and(valid) {
+        return Err(Error::Invalid);
+    }
+    if args.as_object().is_none_or(|v| {
+        v.len() != fields.len() + 1 + usize::from(scoped) + usize::from(args.get("page").is_some())
+    }) {
+        return Err(Error::Invalid);
+    }
+    for k in *fields {
+        let s = args[*k].as_str().ok_or(Error::Invalid)?;
+        let invalid = if *k == "query" {
+            s.trim().is_empty() || s.len() > 256
+        } else if *k == "text" {
+            s.trim().is_empty() || s.len() > 65536
+        } else {
+            !valid(s)
+        };
+        if invalid {
+            return Err(Error::Invalid);
+        }
+    }
+    let id = args["profile"].as_str().ok_or(Error::Invalid)?;
+    let routes =
+        c.0.routes
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .upgrade()
+            .ok_or(Error::ProfileUnavailable)?;
+    let p = routes.profiles.get(id).ok_or(Error::ProfileUnavailable)?;
+    if !p.allows(name) || (is_search(name) && !scoped && !p.allows("agent_list")) {
+        return Err(Error::Agent(a::Error::Denied));
+    }
+    let check = |l: &Ledger| {
+        if !c.0.dot_access.load(Ordering::SeqCst) {
+            return Err(Error::Denied);
+        }
+        l.access(token, "agents:act")?;
+        p.check(l)
+    };
+    let sessions = c.update(|l| {
+        check(l)?;
+        let mut sessions = p.policy.sessions.clone();
+        if let Some(more) = l.routing.created.get(id) {
+            sessions.extend(more.iter().cloned())
+        }
+        Ok(sessions)
+    })?;
+    let session = args["session"].as_str().unwrap_or_default();
+    let request = args["request"].as_str().unwrap_or_default();
+    let workspace_history = p.policy.workspace_history == Some(true)
+        && p.policy.agent.list
+        && p.policy.agent.load
+        && p.policy.agent.history;
+    let needs_listing =
+        name != "agent_session" && !session.is_empty() && !sessions.iter().any(|s| s == session);
+    if needs_listing
+        && !(workspace_history
+            && matches!(
+                name,
+                "agent_read" | "agent_search" | "agent_semantic_search"
+            ))
+    {
+        return Err(Error::Agent(a::Error::Denied));
+    }
+    let data = if name == "agent_profile" {
+        let actions: Vec<_> = ACTIONS
+            .iter()
+            .filter(|a| p.allows(a.0))
+            .map(|a| a.0)
+            .collect();
+        json!({"profile":id,"actions":actions,"workspaceHistory":workspace_history,"approvedSessionCount":(p.policy.agent.list && !workspace_history).then_some(sessions.len())})
+    } else if p.native {
+        let _guard = p
+            .client
+            .try_lock()
+            .map_err(|_| Error::Agent(a::Error::Busy))?;
+        c.update(|l| check(l))?;
+        native::action(
+            p,
+            name,
+            session,
+            args["query"].as_str().unwrap_or_default(),
+            page,
+        )
+        .map_err(Error::Agent)?
+    } else if name == "agent_cancel" {
+        let active = p.active.lock().map_err(|_| Error::Storage)?;
+        let turn = active
+            .as_ref()
+            .filter(|a| a.session == session && a.request == request)
+            .ok_or(Error::Conflict)?;
+        turn.cancel.store(true, Ordering::Release);
+        json!({"cancellationRequested":true})
+    } else {
+        let mut slot = p
+            .client
+            .try_lock()
+            .map_err(|_| Error::Agent(a::Error::Busy))?;
+        if name == "agent_new" {
+            c.update(|l| {
+                check(l)?;
+                if !l
+                    .routing
+                    .claims
+                    .insert(hash(&json!([id, "create", request]).to_string()))
+                {
+                    return Err(Error::Conflict);
+                }
+                Ok(())
+            })?;
+        }
+        if slot.is_none() && name == "agent_send" && !p.allows("agent_read") {
+            return Err(Error::Agent(a::Error::Denied));
+        }
+        if slot.is_none() {
+            let approved = a::Approved {
+                binding: p.binding.clone(),
+                program: p.policy.program.clone().ok_or(Error::Denied)?,
+                args: p.policy.args.clone(),
+                permissions: p.policy.agent,
+                loadable: sessions.clone(),
+            };
+            *slot = Some(
+                a::Client::spawn_owned(
+                    approved,
+                    Arc::new(Claims {
+                        cloud: c.clone(),
+                        profile: Arc::downgrade(p),
+                    }),
+                    Duration::from_secs(60),
+                    p.stop.clone(),
+                )
+                .map_err(Error::Agent)?,
+            );
+        }
+        let client = slot.as_mut().ok_or(Error::Invalid)?;
+        c.update(|l| check(l))?;
+        let outcome = (|| -> a::Result<Value> {
+            if needs_listing
+                && !client
+                    .catalog(true)?
+                    .iter()
+                    .any(|row| row["sessionId"] == session)
+            {
+                return Err(a::Error::Denied);
+            }
+            let recheck = || c.update(|l| check(l)).map_err(|_| a::Error::Denied);
+            recheck()?;
+            Ok(match name {
+                "agent_list" | "agent_find" | "agent_session" => {
+                    let mut visible = client.catalog(false)?.into_iter().filter(|row| {
+                        let id = row["sessionId"].as_str().unwrap_or_default();
+                        workspace_history || sessions.iter().any(|s| s == id)
+                    });
+                    if name == "agent_session" {
+                        let row = visible
+                            .find(|row| row["sessionId"] == session)
+                            .ok_or(a::Error::Denied)?;
+                        return Ok(json!({"sessionId":session,"title":row["title"]}));
+                    }
+                    let query = args["query"].as_str().unwrap_or_default().to_lowercase();
+                    let rows: Vec<_> = visible
+                        .filter(|row| {
+                            let id = row["sessionId"].as_str().unwrap_or_default();
+                            id.to_lowercase().contains(&query)
+                                || row["title"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_lowercase()
+                                    .contains(&query)
+                        })
+                        .collect();
+                    search::list_page(rows, page)?
+                }
+                "agent_semantic_search" | "agent_search"
+                    if !scoped || name == "agent_semantic_search" =>
+                {
+                    let start = std::time::Instant::now();
+                    let ids = if scoped {
+                        vec![session.to_owned()]
+                    } else {
+                        client
+                            .catalog(workspace_history)?
+                            .into_iter()
+                            .filter_map(|row| {
+                                let id = row["sessionId"].as_str()?;
+                                (workspace_history || sessions.iter().any(|v| v == id))
+                                    .then(|| id.to_owned())
+                            })
+                            .collect()
+                    };
+                    let total = ids.len();
+                    let mut histories = Vec::new();
+                    let mut bytes = 0;
+                    for id in ids.into_iter().take(32) {
+                        if start.elapsed() >= Duration::from_secs(12) || bytes >= 4 * 1024 * 1024 {
+                            break;
+                        }
+                        recheck()?;
+                        let chunks = client.load(&id)?;
+                        bytes += chunks.iter().map(String::len).sum::<usize>();
+                        histories.push((id, chunks));
+                    }
+                    let partial = histories.len() < total;
+                    let mut v = search::search(
+                        args["query"].as_str().ok_or(a::Error::Invalid)?,
+                        name == "agent_semantic_search",
+                        histories,
+                    );
+                    if partial {
+                        v["truncated"] = json!(true);
+                    }
+                    v
+                }
+                "agent_search" => search::keyword(
+                    session,
+                    args["query"].as_str().ok_or(a::Error::Invalid)?,
+                    &client.load(session)?,
+                ),
+                "agent_read" => search::read_page(&client.load(session)?, page)?,
+                "agent_new" => {
+                    let s = client.new_session()?;
+                    c.update(|l| {
+                        check(l)?;
+                        l.routing
+                            .created
+                            .entry(id.into())
+                            .or_default()
+                            .insert(s.clone());
+                        Ok(())
+                    })
+                    .map_err(|_| a::Error::Denied)?;
+                    json!({"session":s})
+                }
+                "agent_send" => {
+                    client.ensure_loaded(session)?;
+                    // Loading can block. Recheck the grant before claiming or sending the prompt.
+                    c.update(|l| check(l)).map_err(|_| a::Error::Denied)?;
+                    let mut active = p.active.lock().map_err(|_| a::Error::Denied)?;
+                    client.prompt(
+                        session,
+                        request,
+                        args["text"].as_str().ok_or(a::Error::Invalid)?,
+                    )?;
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    *active = Some(Active {
+                        session: session.into(),
+                        request: request.into(),
+                        cancel: cancel.clone(),
+                    });
+                    drop(active);
+                    let result = if p.policy.agent.cancel {
+                        client.finish_cancellable(&cancel)
+                    } else {
+                        client.finish()
+                    };
+                    p.active.lock().map_err(|_| a::Error::Denied)?.take();
+                    let turn = result?;
+                    json!({"chunks":turn.chunks,"stopReason":turn.stop})
+                }
+                _ => return Err(a::Error::Invalid),
+            })
+        })();
+        if matches!(
+            outcome,
+            Err(a::Error::Disconnected | a::Error::Timeout | a::Error::Remote | a::Error::Invalid)
+        ) || p.stop.load(Ordering::Acquire)
+        {
+            slot.take();
+        }
+        outcome.map_err(Error::Agent)?
+    };
+    c.update(|l| check(l))?;
+    Ok(
+        json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data,"isError":false}),
+    )
+}

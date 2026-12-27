@@ -1,0 +1,40 @@
+[package]
+name = "dotway-cloud"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dotway-agents={path="../agents"}
+axum = "0.8"
+tokio = { version="1", features=["rt-multi-thread","net","macros"] }
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+url = "2"
+base64 = "0.22"
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2"
+rand = "0.8"
+aes-gcm = "0.10"
+rusqlite = {version="0.37",features=["bundled"]}
+chrono = "0.4"
+reqwest = {version="0.12",default-features=false,features=["blocking","rustls-tls"]}
+
+[target.'cfg(windows)'.dependencies]
+keyring = {version="3",features=["windows-native"]}
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = {version="3",features=["apple-native"]}
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = {version="3",features=["sync-secret-service","crypto-rust"]}
+
+[dev-dependencies]
+tempfile="3"
+tower={version="0.5",features=["util"]}
+
+[[test]]
+name="routing"
+harness=false
+
+[[test]]
+name="loopback"
+harness=false

@@ -1,0 +1,45 @@
+[package]
+name = "dotway-desktop"
+version = "1.0.0"
+edition = "2024"
+
+[features]
+default = ["relay"]
+relay = ["dep:tokio-tungstenite", "dep:futures-util"]
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-tungstenite = {version="0.30", features=["rustls-tls-webpki-roots"], optional=true}
+futures-util = {version="0.3", features=["sink"], optional=true}
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+arboard = { version = "3", default-features = false }
+open = "5"
+url = "2"
+zeroize = "1"
+dotway-cloud = { path = "../cloud" }
+axum = "0.8"
+tower = {version="0.5", features=["util"]}
+tokio = { version = "1", features = ["rt-multi-thread","net","time"] }
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+rand = "0.8"
+sha2 = "0.10"
+base64 = "0.22"
+dirs = "6"
+tempfile = "3"
+reqwest = {version="0.12",default-features=false,features=["blocking","rustls-tls"]}
+velopack = { version = "1.2.161", features = ["public-utils"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
+semver = "1.0"
+zip = { version = "8.6", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = {version="3",features=["apple-native"]}
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+keyring = {version="3",features=["sync-secret-service","crypto-rust"]}
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5"
+keyring = {version="3",features=["windows-native"]}

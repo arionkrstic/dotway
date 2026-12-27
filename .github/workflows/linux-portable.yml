@@ -1,0 +1,32 @@
+name: Portable Linux
+on:
+  push:
+    branches: [shared/integration]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdbus-1-dev libwayland-dev libxkbcommon-dev mesa-vulkan-drivers libvulkan1 libasound2-dev libx11-dev
+          rustup update stable
+          rustup default stable
+      - run: python3 tools/package.py
+      - name: Check extracted package
+        run: |
+          tar -xzf dist/DotWay-Linux-x86_64.tar.gz -C "$RUNNER_TEMP"
+          test -x "$RUNNER_TEMP/Dot Way/Dot Way"
+          test -x "$RUNNER_TEMP/Dot Way/dotway-stdio"
+          cmp LICENSE "$RUNNER_TEMP/Dot Way/LICENSE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DotWay-Linux-x86_64
+          path: dist/DotWay-Linux-x86_64.tar.gz
+          if-no-files-found: error
