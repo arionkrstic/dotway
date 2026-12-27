@@ -123,3 +123,19 @@ jobs:
                           assert info["CFBundleInfoDictionaryVersion"] == "6.0", info
               print(f"Verified {archive}")
           PY
+
+      - name: Save release packages
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DotWay-${{ runner.os }}-${{ runner.arch }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          path: |
+            dist/DotWay-*.zip
+            dist/DotWay-*.tar.gz
+            dist/DotWay-*.deb
+            dist/DotWay-*.dmg
+            dist/DotWay-*-Setup.exe
+            !dist/*-debug.*
