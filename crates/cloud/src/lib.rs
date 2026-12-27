@@ -156,8 +156,21 @@ pub struct Subscription {
     pub channel: String,
     pub expires_ms: i64,
 }
+impl Ledger {
+    fn renewal_binding(&self) -> Option<String> {
+        if self.subs.len() != 1 {
+            return None;
+        }
+        let d = self.subs.values().next()?;
+        Some(format!("{}:{}", d.info.id, d.generation))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Destination {
+    // Stable only for a renewal of this exact destination using the same key.
+    #[serde(default)]
+    generation: String,
     info: Subscription,
     url: String,
     key: Vec<u8>,
@@ -328,6 +341,10 @@ impl Cloud {
                     && g.scope.split_whitespace().any(|s| s == "agents:act")
             }))
         })
+    }
+    /// Opaque local identity, including expired subscriptions awaiting renewal.
+    pub fn renewal_binding(&self) -> Result<Option<String>> {
+        self.update(|l| Ok(l.renewal_binding()))
     }
     pub fn subscriptions(&self) -> Result<Vec<Subscription>> {
         self.update(|l| {

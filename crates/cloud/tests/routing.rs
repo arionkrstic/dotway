@@ -353,7 +353,7 @@ async fn run() {
         "args":["peer"],"sessions":["known","removed"],
         "agent":{"launch":true,"list":true,"load":true,"history":true,
                  "create":true,"send":true,"cancel":true},
-        "dot":{"send":true,"history":true,"create":true,"load":true},
+        "dot":{"list":true,"send":true,"history":true,"create":true,"load":true},
         "channel":"default"
     }]});
     let mut limited = file["profiles"][0].clone();
@@ -957,6 +957,50 @@ async fn run() {
         json!({"id":2,"method":"_dotbridge/resume","params":{"sessionId":acp_id,"cwd":cwd}}),
         json!({"id":3,"method":"_dotbridge/history","params":{"sessionId":acp_id,"limit":5}}),
     ];
+    let standard = vec![
+        resume[0].clone(),
+        json!({"id":11,"method":"session/list","params":{"cwd":cwd}}),
+        json!({"id":12,"method":"session/load","params":{"sessionId":acp_id,"cwd":cwd,"mcpServers":[]}}),
+    ];
+    let replay = || {
+        retry(Protocol::Acp, standard.clone())
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect::<Vec<_>>()
+    };
+    for invalid in [
+        json!({"id":11,"method":"session/list","params":{"cwd":cwd.join("other")}}),
+        json!({"id":12,"method":"session/load","params":{"sessionId":acp_id,"cwd":cwd,"mcpServers":[{}]}}),
+        json!({"id":13,"method":"session/load","params":{"sessionId":acp_id,"cwd":cwd.join("other"),"mcpServers":[]}}),
+    ] {
+        let result = retry(Protocol::Acp, vec![standard[0].clone(), invalid]);
+        assert!(
+            result.contains("\"error\"") && !result.contains("session/update"),
+            "{result}"
+        );
+    }
+    let frames = replay();
+    assert_eq!(
+        frames[0]["result"]["agentCapabilities"]["loadSession"],
+        true
+    );
+    assert!(frames[0]["result"]["agentCapabilities"]["sessionCapabilities"]["list"].is_object());
+    assert_eq!(
+        frames[1]["result"]["sessions"],
+        json!([{"sessionId":acp_id,"cwd":cwd}])
+    );
+    for (i, role, text) in [
+        (2, "user_message_chunk", "hi"),
+        (3, "agent_message_chunk", "from Dot"),
+    ] {
+        assert_eq!(frames[i]["method"], "session/update");
+        assert_eq!(frames[i]["params"]["sessionId"], acp_id);
+        assert_eq!(frames[i]["params"]["update"]["sessionUpdate"], role);
+        assert_eq!(frames[i]["params"]["update"]["content"]["text"], text);
+    }
+    assert_eq!(frames.len(), 5);
+    assert_eq!(frames[4]["id"], 12);
+    assert_eq!(frames[4]["result"], json!({}));
     let r = retry(Protocol::Acp, resume.clone());
     assert!(r.contains("Complete") && !r.contains("unrelated"), "{r}");
     restarted
@@ -966,6 +1010,9 @@ async fn run() {
             session: acp_id.as_str().unwrap().into(),
         })
         .unwrap();
+    let closed = replay();
+    assert_eq!(closed[1]["result"]["sessions"], json!([]));
+    assert!(closed[2]["error"].is_object());
     assert!(!retry(Protocol::Acp, resume).contains("Complete"));
     assert_eq!(f.0.lock().unwrap().len(), before);
     let cold_send = rpc(

@@ -22,6 +22,10 @@ home=profile_scope('default').profile_dir
 assert Path(sys.argv[1]).resolve() in home.resolve().parents, home
 print(home)
 with open_persistence(profile_scope(home=home), eager=True) as p:
+ for i in range(33):
+  name = 'filler' + str(i)
+  p.sessions.create(NewSession(name,'desktop',profile_name='default',cwd=str(Path.home())))
+  p.messages.append(name,NewMessage('user','filler '+name))
  for name in ('desktop','gui','cli','acp','tool','subagent'):
   p.sessions.create(NewSession(name,name,profile_name='default',cwd=str(Path.home())))
   p.messages.append(name,NewMessage('user','orchid '+name))

@@ -46,7 +46,7 @@ impl Host {
         if p.policy.channel.is_none()
             || match mode {
                 Protocol::Mcp => !d.send && !d.history,
-                Protocol::Acp => !(d.create || d.load && d.history),
+                Protocol::Acp => !(d.list || d.create || d.load && d.history),
             }
         {
             return Err(Error::Denied);
@@ -257,6 +257,78 @@ impl Local {
     }
 }
 impl a::Dot for Local {
+    fn supports_sessions(&self) -> bool {
+        matches!(self.mode, Protocol::Acp)
+    }
+    fn sessions(&self, b: &a::Binding, after: Option<&str>) -> a::Result<Vec<String>> {
+        if !self.supports_sessions()
+            || !self.p.policy.dot.list
+            || self.stopped()
+            || b != &self.p.binding
+        {
+            return Err(a::Error::Denied);
+        }
+        self.cloud
+            .update(|l| {
+                self.p.check(l)?;
+                let prefix = format!("{}:", b.agent);
+                Ok(l.routing
+                    .local_sessions
+                    .iter()
+                    .filter_map(|k| k.strip_prefix(&prefix))
+                    .filter(|id| id.starts_with("acp-") && after.is_none_or(|cursor| *id > cursor))
+                    .filter(|id| {
+                        self.cloud
+                            .check(
+                                l,
+                                &Session {
+                                    owner: b.owner.clone(),
+                                    agent: b.agent.clone(),
+                                    session: (*id).to_owned(),
+                                },
+                            )
+                            .is_ok()
+                    })
+                    .take(101)
+                    .map(str::to_owned)
+                    .collect())
+            })
+            .map_err(|_| a::Error::Denied)
+    }
+    fn replay(&self, s: &a::Scope) -> a::Result<Vec<(String, String)>> {
+        if !self.supports_sessions() {
+            return Err(a::Error::Denied);
+        }
+        self.resume(s)?;
+        self.cloud
+            .update(|l| {
+                self.check(l, s)?;
+                let session = self.session(s);
+                let mut turns = Vec::new();
+                let mut remaining = 1024 * 1024usize;
+                for e in l
+                    .entries
+                    .iter()
+                    .filter(|e| e.session == session && e.receipt.status == Status::Complete)
+                {
+                    // Only completed pairs, never progress events, pushes or other sessions.
+                    let answer = l
+                        .inbox
+                        .iter()
+                        .find(|i| {
+                            i.message.kind == Kind::Final
+                                && i.message.request_id.as_ref() == Some(&e.receipt.request_id)
+                        })
+                        .ok_or(Error::Invalid)?;
+                    remaining = remaining
+                        .checked_sub(e.text.len() + answer.message.text.len())
+                        .ok_or(Error::Invalid)?;
+                    turns.push((e.text.clone(), answer.message.text.clone()));
+                }
+                Ok(turns)
+            })
+            .map_err(|_| a::Error::Stale)
+    }
     fn open(&self, b: &a::Binding) -> a::Result<String> {
         if b != &self.p.binding || !self.p.policy.dot.create || self.stopped() {
             return Err(a::Error::Denied);

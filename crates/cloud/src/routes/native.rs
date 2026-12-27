@@ -77,8 +77,10 @@ pub(super) fn action(
     ) {
         return Err(Error::Denied);
     }
-    let (histories, partial): (Vec<(String, Vec<String>)>, bool) = if session.is_empty() {
-        serde_json::from_value(call(json!({"op":"batch"}))?).map_err(|_| Error::Invalid)?
+    type Batch = (Vec<(String, Vec<String>)>, Option<u64>, Option<String>);
+    let (histories, next, oversized): Batch = if session.is_empty() {
+        serde_json::from_value(call(json!({"op":"batch","page":page}))?)
+            .map_err(|_| Error::Invalid)?
     } else {
         let chunks: Vec<String> =
             serde_json::from_value(call(payload(Some(session))?)?).map_err(|_| Error::Invalid)?;
@@ -88,10 +90,14 @@ pub(super) fn action(
         if name == "agent_search" {
             return Ok(super::search::keyword(session, query, &chunks));
         }
-        (vec![(session.to_owned(), chunks)], false)
+        (vec![(session.to_owned(), chunks)], None, None)
     };
     let mut result = super::search::search(query, name == "agent_semantic_search", histories);
-    if partial {
+    if let Some(id) = oversized {
+        result["partialSession"] = json!(id);
+    }
+    if let Some(offset) = next {
+        result["nextPage"] = json!(offset);
         result["truncated"] = json!(true);
     }
     Ok(result)

@@ -34,6 +34,12 @@ struct Registration {
     callback: Option<String>,
 }
 trait Backend {
+    fn renewal_binding(&self) -> Option<String> {
+        None
+    }
+    fn suspend(&mut self) -> Result<(), Fault> {
+        self.access(false, false)
+    }
     fn chats_available(&self) -> bool {
         self.prompts_available()
     }
@@ -70,7 +76,17 @@ trait Backend {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Choices {
+    local: bool,
+    dot: bool,
+    chats: bool,
+    prompts: bool,
+}
+
 struct Host<B> {
+    binding: Option<String>,
+    suspended: Option<Choices>,
     io: B,
     registration: Option<Registration>,
     allowed: bool,
@@ -86,6 +102,8 @@ impl<B: Backend> Host<B> {
         Self {
             io,
             registration: None,
+            binding: None,
+            suspended: None,
             allowed: false,
             dot: false,
             chats: false,
@@ -97,6 +115,8 @@ impl<B: Backend> Host<B> {
     }
     fn stop(&mut self) {
         self.io.stop();
+        self.binding = None;
+        self.suspended = None;
         self.registration = None;
         self.allowed = false;
         self.dot = false;
@@ -192,25 +212,63 @@ impl<B: Backend> Host<B> {
             });
         }
         let (authorized, sub) = self.io.status()?;
+        // A short renewal gap is not an opt-out. Never transfer a grant to
+        // another subscription, through sign-out, or across an explicit change.
+        let active = self.allowed || self.dot;
+        let binding = if active
+            || self.suspended.is_some()
+            || matches!(a, Action::Permission(true) | Action::Dot(true))
+        {
+            self.io.renewal_binding()
+        } else {
+            None
+        };
+        let same =
+            authorized && binding.is_some() && self.binding == binding && self.io.available();
+        let passive = matches!(a, Action::CheckSubscription);
+        let mut wanted = Choices {
+            local: self.allowed,
+            dot: self.dot,
+            chats: self.chats,
+            prompts: self.prompts,
+        };
+        if self.suspended.is_some() && (!same || !passive) {
+            self.suspended = None;
+            self.binding = None;
+            self.io.access(false, false)?;
+        }
+        if same && passive && !sub && active {
+            self.suspended = Some(wanted);
+        }
+        if same
+            && passive
+            && sub
+            && let Some(saved) = self.suspended.take()
+        {
+            wanted = saved;
+        }
+        if active && self.binding.is_some() && !same {
+            wanted = Choices::default();
+        }
         let allowed = authorized
             && sub
             && self.io.available()
             && match a {
                 Action::Permission(on) => on,
-                _ => self.allowed,
+                _ => wanted.local,
             };
         let dot = authorized
             && sub
             && self.io.available()
             && match a {
                 Action::Dot(on) => on,
-                _ => self.dot,
+                _ => wanted.dot,
             };
         let chats = dot
             && self.io.chats_available()
             && match a {
                 Action::HermesChats(on) => on,
-                _ => self.chats,
+                _ => wanted.chats,
             };
         if chats != self.chats {
             self.io.set_chats(chats);
@@ -220,14 +278,19 @@ impl<B: Backend> Host<B> {
             && self.io.prompts_available()
             && match a {
                 Action::HermesPrompts(on) => on,
-                _ => self.prompts,
+                _ => wanted.prompts,
             };
         if prompts != self.prompts {
             self.io.set_prompts(prompts);
             self.prompts = prompts;
         }
         if allowed != self.allowed || dot != self.dot {
-            self.io.access(allowed, dot)?;
+            if self.suspended.is_some() {
+                self.io.suspend()?;
+            } else {
+                self.io.access(allowed, dot)?;
+                self.binding = if allowed || dot { binding } else { None };
+            }
             self.dot = dot;
             self.allowed = allowed;
         }

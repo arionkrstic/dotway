@@ -175,9 +175,39 @@ fn permissions_are_independent_and_revoke_on_subscription_loss() {
     x.step(Action::CheckSubscription);
     assert!(!x.io.allowed && !x.prompts);
 }
+#[test]
+fn same_subscription_renewal_recovers_only_approved_directions() {
+    let mut x = Host::new(Fake {
+        auth: true,
+        sub: true,
+        saved: true,
+        ..Default::default()
+    });
+    x.step(Action::Enable {
+        route: Route::Custom,
+        origin: None,
+    });
+    x.step(Action::Dot(true));
+    x.step(Action::HermesChats(true));
+    assert!(x.io.allowed && x.chats);
+    x.io.sub = false;
+    x.step(Action::CheckSubscription);
+    assert!(!x.io.allowed && !x.chats);
+    x.io.sub = true;
+    x.step(Action::CheckSubscription);
+    assert!(x.io.allowed && x.dot && x.chats && !x.prompts && !x.allowed);
+    x.io.sub = false;
+    x.step(Action::CheckSubscription);
+    x.io.binding_changed = true;
+    x.io.sub = true;
+    x.step(Action::CheckSubscription);
+    assert!(!x.dot && !x.chats && !x.io.allowed);
+}
+
 const CB: &str = "https://chatgpt.com/connector/oauth/a";
 #[derive(Default)]
 struct Fake {
+    binding_changed: bool,
     active: bool,
     auth: bool,
     sub: bool,
@@ -187,6 +217,9 @@ struct Fake {
     armed: bool,
 }
 impl Backend for Fake {
+    fn renewal_binding(&self) -> Option<String> {
+        Some(self.binding_changed.to_string())
+    }
     fn prompts_available(&self) -> bool {
         true
     }

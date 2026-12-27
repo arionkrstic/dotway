@@ -98,6 +98,49 @@ a channel and either `dot.create` or both `dot.load` and `dot.history` are requi
   ordered frames. Never publish this port. Ticket possession authorizes the
   bound protocol and profile, not a particular OS process.
 
+### Keep Hermes alongside other ACP agents
+
+On Desktop, an existing `agents.json` replaces the built-ins by default.
+To keep both, set `"owner": "desktop"` and `"include_defaults": true` in the
+same object as `profiles`. Use distinct IDs (not `local`, `hermes`,
+`hermes-prompts` or `hermes-desktop`). Add-on ACP profiles can allow launch,
+list, load, history and create, not send or cancel. The existing profile pins
+and permission switches still apply. Only trust installed adapters you chose.
+
+For example, to add OpenCode alongside Hermes, substitute your own verified
+workspace and executable paths in this `agents.json` (OpenCode 1.19.6):
+
+```json
+{
+  "owner": "desktop",
+  "include_defaults": true,
+  "profiles": [{
+    "id": "opencode",
+    "workspace": "C:/Work/Project",
+    "program": "C:/Tools/opencode.exe",
+    "args": ["acp", "--pure"],
+    "workspace_history": true,
+    "agent": {"launch": true, "list": true, "load": true, "history": true, "create": true}
+  }]
+}
+```
+
+When enabled, this permits reading ACP history for that workspace and
+creating empty sessions. To narrow history access, omit `workspace_history`
+and supply an explicit `sessions` list.
+
+Call `agent_profiles` first. If no profiles are available, follow `nextStep`;
+don't infer there are no chats. For ordinary default Hermes Desktop chats,
+check `hermesDesktop` and use the separate read-only `hermes-desktop` profile.
+`hermes-acp` lists ACP sessions, not the full Desktop catalog. For cross-chat
+`agent_search` and `agent_semantic_search`, pass the returned `nextPage` as
+`page` with the same query until absent. Pages are independently ranked and
+bounded; check truncation and `partialSession` before assuming coverage.
+
+During subscription expiry the desktop closes access. In the same process it
+can restore approved choices on renewal of the same subscription only. A new
+binding or explicit revocation must not inherit those choices.
+
 ### Read approved history from a non-Hermes ACP agent
 
 For a peer that speaks ACP over stdio, use a trusted host policy like this
@@ -126,7 +169,8 @@ This permits launching the peer and reading the approved session, not creating
 sessions or sending prompts. Leave `workspace_history` unset. Use the authenticated
 plugin `/mcp` with Dot access enabled and `agents:act` approved. Check
 `agent_profiles` and `agent_profile` first: they report policy, not negotiated
-peer support. Each block below is the `params` object for one `tools/call`.
+peer support. Use `agent_capabilities` with the profile ID to launch the approved
+peer and check which actions it supports. Each block below is the `params` object for one `tools/call`.
 
 List approved metadata. The peer must advertise `sessionCapabilities.list`;
 only rows matching the workspace `cwd` exactly are eligible. Use `agent_find`

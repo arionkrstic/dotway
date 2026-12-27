@@ -105,7 +105,11 @@ def metadata(entry):
 
 
 def execute(request):
-    if request in ({'op': 'list'}, {'op': 'batch'}):
+    if request == {'op': 'list'}:
+        session = None
+    elif (isinstance(request, dict) and request.keys() == {'op', 'page'}
+          and request['op'] == 'batch' and type(request['page']) is int
+          and 0 <= request['page'] <= 0xffffffff):
         session = None
     elif (isinstance(request, dict) and request.keys() == {'op', 'session'}
           and request['op'] == 'read' and isinstance(request['session'], str)
@@ -123,18 +127,24 @@ def execute(request):
         if request['op'] == 'batch':
             histories = []
             budget = 4 * 1024 * 1024
-            for entry, ids in entries:
+            for offset, (entry, ids) in enumerate(entries):
+                if offset < request['page']:
+                    continue
                 if len(histories) == 32:
-                    return [histories, True]
+                    return [histories, offset, None]
                 sid = entry.session.session_id
                 chunks = []
                 histories.append((sid, chunks))
                 for text in conversation(db, ids):
                     budget -= len(json.dumps(text)) + 1
                     if budget < 0:
-                        return [histories, True]
+                        # Retry this chat with a fresh budget unless it alone
+                        # exhausts the limit. Mark oversized history explicitly.
+                        if len(histories) > 1:
+                            return [histories[:-1], offset, None]
+                        return [histories, offset + 1, sid]
                     chunks.append(text)
-            return [histories, False]
+            return [histories, None, None]
         if session is None:
             return [metadata(entry) for entry, ids in entries]
         # Never resolve aliases/prefixes or rely on a previous list request.

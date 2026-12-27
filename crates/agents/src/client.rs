@@ -130,6 +130,12 @@ impl Drop for Client<'_> {
     }
 }
 impl<'a> Client<'a> {
+    pub fn supports_list(&self) -> bool {
+        self.list
+    }
+    pub fn supports_load(&self) -> bool {
+        self.load
+    }
     pub fn spawn(a: Approved, ledger: &'a (dyn Ledger + Sync), timeout: Duration) -> Result<Self> {
         Self::start_peer(a, Claims::Borrowed(ledger), timeout, None)
     }

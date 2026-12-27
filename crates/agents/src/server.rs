@@ -9,6 +9,19 @@ pub struct Server {
     initialized: bool,
     ready: bool,
 }
+// Buffer a complete replay before changing the active session or writing any frames.
+fn chunk(out: &mut Vec<u8>, session: &str, kind: &str, text: &str) -> Result<()> {
+    write_frame(
+        out,
+        &json!({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":session,"update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}
+        }}),
+    )?;
+    if out.len() as u64 > MAX {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
 impl Server {
     pub fn mcp(scope: Scope, policy: Permissions) -> Self {
         Self {
@@ -75,7 +88,7 @@ impl Server {
                 write_frame(&mut output, &failure(&Value::Null, -32600, "Invalid id"))?;
                 continue;
             }
-            let mut update = None;
+            let mut update = Vec::new();
             let reply = match self.handle(&q, dot, ledger, &mut update) {
                 Ok(r) => response(id, r),
                 Err(Error::Unsupported) => failure(id, -32601, "Unavailable method"),
@@ -85,8 +98,8 @@ impl Server {
                 Err(Error::Denied) => failure(id, -32003, "Not permitted"),
                 Err(_) => failure(id, -32603, "Transport failed"),
             };
-            if let Some(u) = update {
-                write_frame(&mut output, &u)?
+            if reply.get("error").is_none() {
+                output.write_all(&update)?;
             }
             write_frame(&mut output, &reply)?;
         }
@@ -97,7 +110,7 @@ impl Server {
         q: &Value,
         dot: &dyn Dot,
         ledger: &dyn Ledger,
-        update: &mut Option<Value>,
+        update: &mut Vec<u8>,
     ) -> Result<Value> {
         let m = field(q, "method")?;
         let p = &q["params"];
@@ -117,7 +130,12 @@ impl Server {
                         return Err(Error::Invalid);
                     }
                     self.ready = true;
-                    json!({"protocolVersion":1,"agentCapabilities":{"loadSession":false},"agentInfo":info})
+                    let persistent = dot.supports_sessions();
+                    let mut caps = json!({"loadSession":persistent && self.policy.load && self.policy.history});
+                    if persistent && self.policy.list {
+                        caps["sessionCapabilities"] = json!({"list":{}});
+                    }
+                    json!({"protocolVersion":1,"agentCapabilities":caps,"agentInfo":info})
                 }
             };
             self.initialized = true;
@@ -269,6 +287,48 @@ impl Server {
                     *current = Some(session.clone());
                     Ok(json!({"sessionId":session}))
                 }
+                "session/list" => {
+                    require(policy.list && dot.supports_sessions())?;
+                    require(p["cwd"].is_null() || p["cwd"] == json!(binding.cwd))?;
+                    let cursor = match &p["cursor"] {
+                        Value::Null => None,
+                        Value::String(s) => Some(valid(s)?),
+                        _ => return Err(Error::Invalid),
+                    };
+                    let ids = dot.sessions(binding, cursor)?;
+                    let mut rows = Vec::new();
+                    for id in ids.iter().take(100) {
+                        rows.push(json!({"sessionId":valid(id)?,"cwd":binding.cwd}));
+                    }
+                    let mut result = json!({"sessions":rows});
+                    if ids.len() > 100 {
+                        result["nextCursor"] = json!(ids[99]);
+                    }
+                    Ok(result)
+                }
+                "session/load" => {
+                    require(
+                        policy.load
+                            && policy.history
+                            && dot.supports_sessions()
+                            && p["cwd"] == json!(binding.cwd)
+                            && p["mcpServers"] == json!([]),
+                    )?;
+                    let session = field(p, "sessionId")?;
+                    let scope = Scope {
+                        binding: binding.clone(),
+                        session: session.into(),
+                    };
+                    for (user, agent) in dot.replay(&scope)? {
+                        for (kind, text) in
+                            [("user_message_chunk", user), ("agent_message_chunk", agent)]
+                        {
+                            chunk(update, session, kind, &text)?;
+                        }
+                    }
+                    *current = Some(session.into());
+                    Ok(json!({}))
+                }
                 "_dotbridge/resume" => {
                     require(policy.load && policy.history && p["cwd"] == json!(binding.cwd))?;
                     let session = field(p, "sessionId")?.to_owned();
@@ -323,17 +383,7 @@ impl Server {
                         None => &fallback,
                     };
                     let reply = dispatch(dot, ledger, &scope, request, &text)?;
-                    *update = Some(json!({
-                        "jsonrpc":"2.0",
-                        "method":"session/update",
-                        "params":{
-                            "sessionId":s,
-                            "update":{
-                                "sessionUpdate":"agent_message_chunk",
-                                "content":{"type":"text","text":reply}
-                            }
-                        }
-                    }));
+                    chunk(update, s, "agent_message_chunk", &reply)?;
                     Ok(json!({"stopReason":"end_turn"}))
                 }
                 _ => Err(Error::Unsupported),

@@ -645,6 +645,16 @@ impl Backend for Live {
             lease.prompts.store(on, SeqCst);
         }
     }
+    fn renewal_binding(&self) -> Option<String> {
+        self.cloud.as_ref()?.renewal_binding().ok().flatten()
+    }
+    fn suspend(&mut self) -> Result<(), Fault> {
+        // Keep the already pinned policy; never reload agents.json on auto-resume.
+        let cloud = self.cloud.as_ref().ok_or(STOPPED)?;
+        cloud.set_dot_access(false);
+        cloud.set_local_access(false);
+        Ok(())
+    }
     fn access(&mut self, local: bool, dot: bool) -> Result<(), Fault> {
         let cloud = self.cloud.as_ref().ok_or(STOPPED)?.clone();
         cloud.set_dot_access(false);

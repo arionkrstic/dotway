@@ -182,6 +182,7 @@ impl Cloud {
                 .map_or(0, |old| old.verified))
         })?;
         let mut dest = Destination {
+            generation: random(),
             info: Subscription {
                 id: id.clone(),
                 channel: channel.into(),
@@ -214,6 +215,9 @@ impl Cloud {
         self.update(|l| {
             l.access(token, "events:read")?;
             if let Some(old) = l.subs.remove(&id) {
+                if old.key == dest.key {
+                    dest.generation.clone_from(&old.generation);
+                }
                 dest.previous = if old.key != dest.key {
                     Some((old.key, now() + 300000))
                 } else {

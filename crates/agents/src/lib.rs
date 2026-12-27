@@ -49,6 +49,16 @@ pub trait Ledger {
 }
 /// Trusted local transport. Recheck scope, revocation and freshness on each call.
 pub trait Dot {
+    /// Optional persistence for standard ACP list/load. Never native Dot history.
+    fn supports_sessions(&self) -> bool {
+        false
+    }
+    fn sessions(&self, _binding: &Binding, _after: Option<&str>) -> Result<Vec<String>> {
+        Err(Error::Unsupported)
+    }
+    fn replay(&self, _scope: &Scope) -> Result<Vec<(String, String)>> {
+        Err(Error::Unsupported)
+    }
     fn resume(&self, _scope: &Scope) -> Result<()> {
         Err(Error::Unsupported)
     }

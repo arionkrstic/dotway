@@ -56,6 +56,7 @@ struct Active {
     cancel: Arc<AtomicBool>,
 }
 struct Profile {
+    subscription: Option<String>,
     gate: Arc<dyn Fn() -> bool + Send + Sync>,
     native: bool,
     desktop: bool,
@@ -74,6 +75,10 @@ impl Profile {
     }
     fn check(&self, l: &Ledger) -> Result<()> {
         if !(self.gate)()
+            || self
+                .subscription
+                .as_ref()
+                .is_some_and(|id| l.renewal_binding().as_ref() != Some(id))
             || (self.desktop
                 && (!l
                     .grants
@@ -100,7 +105,7 @@ impl Profile {
         p.launch
             && match name {
                 "agent_list" | "agent_find" | "agent_session" => p.list,
-                "agent_profile" => p.list || p.history || p.create || p.send,
+                "agent_profile" | "agent_capabilities" => p.list || p.history || p.create || p.send,
                 "agent_read" | "agent_search" | "agent_semantic_search" => p.load && p.history,
                 "agent_new" => p.create,
                 "agent_send" => p.send,
@@ -125,6 +130,37 @@ impl Drop for Host {
     }
 }
 impl Cloud {
+    /// Validate custom profiles before merging so duplicate fields and unknown
+    /// permissions cannot be lost in a conversion to generic JSON.
+    pub fn desktop_configuration(bytes: &[u8], owner: &str) -> Result<(Value, bool)> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Config {
+            owner: String,
+            profiles: Vec<Policy>,
+            #[serde(default)]
+            include_defaults: bool,
+        }
+        let config: Config = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+        if config.owner != owner {
+            return Err(Error::Denied);
+        }
+        if config.include_defaults
+            && config.profiles.iter().any(|p| {
+                matches!(
+                    p.id.as_str(),
+                    "local" | "hermes" | "hermes-prompts" | "hermes-desktop"
+                ) || p.agent.send
+                    || p.agent.cancel
+            })
+        {
+            return Err(Error::Invalid);
+        }
+        Ok((
+            json!({"owner":owner,"profiles":config.profiles}),
+            config.include_defaults,
+        ))
+    }
     /// Attach one trusted owner-supplied absolute config file. Never accept a path from MCP.
     pub fn set_local_access(&self, on: bool) {
         self.0.local_access.store(on, Ordering::SeqCst);
@@ -186,6 +222,11 @@ impl Cloud {
             return Err(Error::Conflict);
         }
         let mut profiles = BTreeMap::new();
+        let subscription = if desktop {
+            self.renewal_binding()?
+        } else {
+            None
+        };
         for policy in file.profiles {
             let id = policy.id.clone();
             if !channel_ok(&id)
@@ -232,6 +273,7 @@ impl Cloud {
             profiles.insert(
                 id,
                 Arc::new(Profile {
+                    subscription: subscription.clone(),
                     gate: profile_gate,
                     native,
                     desktop,
@@ -323,7 +365,12 @@ impl a::Ledger for Claims {
             })
     }
 }
-const ACTIONS: [(&str, &str, &[&str]); 10] = [
+const ACTIONS: [(&str, &str, &[&str]); 11] = [
+    (
+        "agent_capabilities",
+        "Start an approved ACP adapter to check negotiated actions, or describe the native Hermes Desktop reader. Does not create a session or send a prompt.",
+        &[],
+    ),
     (
         "agent_profile",
         "Show approved profile capabilities without launching the agent.",
@@ -379,10 +426,10 @@ pub(super) fn catalog(result: &mut Value) -> Result<()> {
     // Discovery can be cached before subscription. Schemas do not grant access.
     let tools = result["tools"].as_array_mut().ok_or(Error::Invalid)?;
     let schemes = json!([{"type":"oauth2","scopes":["agents:act"]}]);
-    tools.push(json!({"name":"agent_profiles","description":"List enabled ACP profile IDs. Ask the user to enable agent access in Dot Way Settings if none are available.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"securitySchemes":schemes,"_meta":{"securitySchemes":schemes}}));
+    tools.push(json!({"name":"agent_profiles","description":"Check agent access before looking up current work. Use hermesDesktop for ordinary Hermes app chats. If unavailable, report nextStep; missing access does not mean empty history.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"securitySchemes":schemes,"_meta":{"securitySchemes":schemes}}));
     for (name, description, fields) in ACTIONS {
         let mut props = json!({"profile":{"type":"string","description":"Use an enabled ID from agent_profiles. Check agent_profile for allowed actions."}});
-        if matches!(name, "agent_list" | "agent_find" | "agent_read") {
+        if is_search(name) || matches!(name, "agent_list" | "agent_find" | "agent_read") {
             props["page"] = json!({"type":"integer","minimum":0,"description":"Repeat with nextPage from the previous result until absent."});
         }
         if is_search(name) {
@@ -417,8 +464,33 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
         return c.update(|ledger| {
             ledger.access(token,"agents:act")?;
             let enabled=c.0.dot_access.load(Ordering::SeqCst);
-            let ids:Vec<_>=routes.iter().flat_map(|r|r.profiles.values()).filter(|p|enabled && p.allows("agent_profile") && p.check(ledger).is_ok()).map(|p|&p.policy.id).collect();
-            let data=json!({"profiles":ids});
+            let profiles=routes.iter().flat_map(|r|r.profiles.values());
+            let ids:Vec<_>=profiles.clone().filter(|p|enabled && p.allows("agent_profile") && p.check(ledger).is_ok()).map(|p|&p.policy.id).collect();
+            let waiting=profiles.clone().any(|p|p.desktop) && !ledger.subs.values().any(|s|s.info.expires_ms>now());
+            let (status,next)=if waiting {
+                ("awaiting_subscription","Wait for Dot to renew the connection. Do not report an empty history.")
+            } else if !enabled {
+                ("access_off","In Dot Way Settings, turn on ‘Dot can read and create ACP chats’. For Hermes Desktop, also turn on ‘Dot can read default Hermes chats’.")
+            } else if routes.is_none() {
+                ("disconnected","Check the connection in Dot Way Settings.")
+            } else if ledger.routing.paused {
+                ("paused","Check agent access in Dot Way Settings.")
+            } else if !profiles.clone().any(|p|p.allows("agent_profile")) {
+                ("not_configured","Check the installed ACP agent and the local profile configuration.")
+            } else if ids.is_empty() {
+                ("unavailable","Check agent permissions and the current connection in Dot Way Settings.")
+            } else { ("ready", "Use agent_capabilities for negotiated support.") };
+            let mut data=json!({"profiles":ids,"status":status,"nextStep":next});
+            if enabled && !waiting && !ledger.routing.paused {
+                let desktop=profiles.into_iter().find(|p|p.native);
+                let (state,hint)=match desktop {
+                    Some(p) if p.check(ledger).is_ok() && p.allows("agent_list") => ("ready","Use hermes-desktop for default Hermes Desktop chats, not the ACP catalog."),
+                    Some(p) if !ledger.routing.revoked.contains(&p.policy.id) && !(p.gate)() => ("permission_off","In Dot Way Settings, turn on ‘Dot can read default Hermes chats’."),
+                    Some(_) => ("unavailable","Check the current connection and profile permissions."),
+                    None => ("not_configured","The Desktop history reader is not configured. ACP history is separate."),
+                };
+                data["hermesDesktop"]=json!({"status":state,"nextStep":hint});
+            }
             Ok(json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data,"isError":false}))
         });
     }
@@ -426,8 +498,13 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
     let args = &params["arguments"];
     let page = match args.get("page") {
         None => 0,
-        Some(v) if matches!(name, "agent_list" | "agent_find" | "agent_read") => {
-            v.as_u64().ok_or(Error::Invalid)?
+        Some(v)
+            if matches!(name, "agent_list" | "agent_find" | "agent_read")
+                || is_search(name) && args.get("session").is_none() =>
+        {
+            v.as_u64()
+                .filter(|v| *v <= u32::MAX as u64)
+                .ok_or(Error::Invalid)?
         }
         _ => return Err(Error::Invalid),
     };
@@ -496,13 +573,18 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
     {
         return Err(Error::Agent(a::Error::Denied));
     }
-    let data = if name == "agent_profile" {
+    let data = if name == "agent_profile" || (p.native && name == "agent_capabilities") {
         let actions: Vec<_> = ACTIONS
             .iter()
             .filter(|a| p.allows(a.0))
             .map(|a| a.0)
             .collect();
-        json!({"profile":id,"actions":actions,"workspaceHistory":workspace_history,"approvedSessionCount":(p.policy.agent.list && !workspace_history).then_some(sessions.len())})
+        if name == "agent_capabilities" {
+            json!({"profile":id,"protocol":"hermes-desktop","actions":actions,"readOnly":true,
+                "sessionList":p.allows("agent_list"),"sessionLoad":p.allows("agent_read"),"workspaceHistory":workspace_history})
+        } else {
+            json!({"profile":id,"actions":actions,"workspaceHistory":workspace_history,"approvedSessionCount":(p.policy.agent.list && !workspace_history).then_some(sessions.len())})
+        }
     } else if p.native {
         let _guard = p
             .client
@@ -581,6 +663,25 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             let recheck = || c.update(|l| check(l)).map_err(|_| a::Error::Denied);
             recheck()?;
             Ok(match name {
+                "agent_capabilities" => {
+                    let list = client.supports_list() && p.allows("agent_list");
+                    let load = client.supports_load() && p.allows("agent_read");
+                    let actions: Vec<_> = ACTIONS
+                        .iter()
+                        .map(|a| a.0)
+                        .filter(|op| {
+                            p.allows(op)
+                                && match *op {
+                                    "agent_list" | "agent_find" | "agent_session" => list,
+                                    "agent_read" | "agent_search" | "agent_semantic_search" => load,
+                                    _ => true,
+                                }
+                        })
+                        .collect();
+                    json!({"profile":id,"protocol":"acp","sessionList":list,"sessionLoad":load,
+                        "workspaceHistory":workspace_history && list && load,"actions":actions,
+                        "searchRequiresSession":!list,"readOnly":!p.allows("agent_send") && !p.allows("agent_new")})
+                }
                 "agent_list" | "agent_find" | "agent_session" => {
                     let mut visible = client.catalog(false)?.into_iter().filter(|row| {
                         let id = row["sessionId"].as_str().unwrap_or_default();
@@ -626,7 +727,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
                     let total = ids.len();
                     let mut histories = Vec::new();
                     let mut bytes = 0;
-                    for id in ids.into_iter().take(32) {
+                    for id in ids.into_iter().skip(page as usize).take(32) {
                         if start.elapsed() >= Duration::from_secs(12) || bytes >= 4 * 1024 * 1024 {
                             break;
                         }
@@ -635,7 +736,8 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
                         bytes += chunks.iter().map(String::len).sum::<usize>();
                         histories.push((id, chunks));
                     }
-                    let partial = histories.len() < total;
+                    let next = page as usize + histories.len();
+                    let partial = next < total;
                     let mut v = search::search(
                         args["query"].as_str().ok_or(a::Error::Invalid)?,
                         name == "agent_semantic_search",
@@ -643,6 +745,9 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
                     );
                     if partial {
                         v["truncated"] = json!(true);
+                        if next > page as usize {
+                            v["nextPage"] = json!(next);
+                        }
                     }
                     v
                 }

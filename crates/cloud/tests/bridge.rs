@@ -133,14 +133,22 @@ async fn rotate_then_gone() {
     assert!(r.0.lock().unwrap().is_empty());
     let mut p = sub();
     let id = rpc(&c, &t, "events/subscribe", p.clone()).await["result"]["id"].clone();
+    let initial = c.renewal_binding().unwrap().unwrap();
+    assert_eq!(
+        rpc(&c, &t, "events/subscribe", p.clone()).await["result"]["id"],
+        id
+    );
+    assert_eq!(c.renewal_binding().unwrap().unwrap(), initial);
     p["delivery"]["secret"] = json!(format!("whsec_{}", STANDARD.encode([8; 32])));
     assert_eq!(rpc(&c, &t, "events/subscribe", p).await["result"]["id"], id);
+    assert_ne!(c.renewal_binding().unwrap().unwrap(), initial);
     assert!(matches!(
         c.dispatch(&scope(), "k", "default", "message"),
         Err(Error::Rejected(410))
     ));
     assert_eq!(r.0.lock().unwrap()[2].split_whitespace().count(), 2);
     assert!(c.subscriptions().unwrap().is_empty());
+    assert!(c.renewal_binding().unwrap().is_none());
 }
 
 #[test]

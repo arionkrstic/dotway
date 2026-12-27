@@ -279,6 +279,25 @@ fn servers() {
         requests.clone(),
     );
     assert!(denied[3]["error"].is_object());
+    let unavailable = run(
+        Server::acp(binding(), allow()),
+        &db,
+        vec![
+            requests[0].clone(),
+            rpc(5, "session/list", json!({})),
+            rpc(
+                6,
+                "session/load",
+                json!({"cwd":binding().cwd,"mcpServers":[],"sessionId":"s"}),
+            ),
+        ],
+    );
+    assert_eq!(
+        unavailable[0]["result"]["agentCapabilities"]["loadSession"],
+        false
+    );
+    assert!(unavailable[0]["result"]["agentCapabilities"]["sessionCapabilities"]["list"].is_null());
+    assert!(unavailable[1]["error"].is_object() && unavailable[2]["error"].is_object());
     assert!(db.calls.lock().unwrap().is_empty());
     let out = run(Server::acp(binding(), allow()), &db, requests);
     assert!(out[2]["error"].is_object());

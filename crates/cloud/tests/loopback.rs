@@ -119,17 +119,43 @@ async fn main() {
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     assert!(call("agent_list", profile.clone()).await["result"].is_null());
     assert!(rpc(&c, &token, "events/subscribe", sub()).await["result"].is_object());
+    c.set_dot_access(false);
+    let off = call("agent_profiles", json!({})).await;
+    let status = &off["result"]["structuredContent"];
+    assert_eq!(status["profiles"], json!([]));
+    assert_eq!(status["status"], "access_off");
+    assert!(status["nextStep"].is_string());
     c.set_dot_access(true);
+    let caps = call("agent_capabilities", profile.clone()).await;
+    let facts = &caps["result"]["structuredContent"];
+    assert_eq!(facts["protocol"], "acp");
+    assert_eq!(facts["sessionList"], true);
+    assert_eq!(facts["sessionLoad"], true);
+    assert!(
+        call("agent_capabilities", json!({"profile":"hermes-prompts"})).await["result"].is_null()
+    );
     if native {
         use std::sync::atomic::Ordering::SeqCst;
         let p = json!({"profile":"hermes-desktop"});
         assert!(call("agent_list", p.clone()).await["result"].is_null());
+        assert_eq!(
+            call("agent_profiles", json!({})).await["result"]["structuredContent"]["hermesDesktop"]
+                ["status"],
+            "permission_off"
+        );
         chats.store(true, SeqCst);
+        assert_eq!(
+            call("agent_profiles", json!({})).await["result"]["structuredContent"]["hermesDesktop"]
+                ["status"],
+            "ready"
+        );
+        let features = call("agent_capabilities", p.clone()).await;
+        assert_eq!(features["result"]["structuredContent"]["readOnly"], true);
         let list = call("agent_list", p.clone()).await;
         let ids = list["result"]["structuredContent"]["sessions"]
             .as_array()
             .expect("native list");
-        assert!(ids.len() == 2 && ids.contains(&json!("desktop")) && ids.contains(&json!("gui")));
+        assert!(ids.len() == 35 && ids.contains(&json!("desktop")) && ids.contains(&json!("gui")));
         let read = call(
             "agent_read",
             json!({"profile":"hermes-desktop","session":"desktop"}),
@@ -148,6 +174,17 @@ async fn main() {
                 .is_null()
         );
         for op in ["agent_search", "agent_semantic_search"] {
+            let batch = call(op, json!({"profile":"hermes-desktop","query":"filler"})).await;
+            let next = &batch["result"]["structuredContent"]["nextPage"];
+            assert_eq!(next, 32);
+            let older = call(
+                op,
+                json!({"profile":"hermes-desktop","query":"filler","page":next}),
+            )
+            .await;
+            let result = &older["result"]["structuredContent"];
+            assert_eq!(result["matches"].as_array().unwrap().len(), 3);
+            assert!(result.get("nextPage").is_none());
             let v = call(op, json!({"profile":"hermes-desktop","query":"orchid"})).await;
             assert_eq!(
                 v["result"]["structuredContent"]["matches"]

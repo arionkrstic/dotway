@@ -73,8 +73,12 @@ malformed JSON or oversized frames terminate the stream. Keep stdout protocol-on
   [Dot::open] supplies a fresh local routing ID, not a new cloud context.
   The final reply is one session/update then end_turn. Reuse
   `_meta["dotbridge/requestId"]` on retries; otherwise the JSON-RPC ID encoded
-  as JSON is the key. Changing both IDs is a new request. No list/load or
-  native history advertised. `_dotbridge/resume` requires `load`, `history`,
+  as JSON is the key. Changing both IDs is a new request. For persistent
+  adapters, `dot.list` enables ACP `session/list` (100 per cursor, exact
+  optional `cwd`). `dot.load` and `dot.history` enable `session/load` (exact
+  `cwd`, empty `mcpServers`), which replays completed user/reply pairs from
+  this binding's local ledger before the response, never native Dot history.
+  `_dotbridge/resume` requires `load`, `history`,
   exact `cwd` and `sessionId`. `_dotbridge/receipt` and `_dotbridge/history`
   require `history` and the current `sessionId`; supply `requestId` or `limit`
   (1–100), respectively. `Dot::resume` and `Dot::receipt` default to unsupported.
