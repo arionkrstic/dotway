@@ -30,7 +30,14 @@ pub(super) async fn connect(url: &str, key: &str) -> Result<Socket, Fault> {
     )
     .await
     .map_err(|_| UNAVAILABLE)?
-    .map_err(|_| UNAVAILABLE)?;
+    .map_err(|err| match err {
+        tokio_tungstenite::tungstenite::Error::Http(response)
+            if matches!(response.status().as_u16(), 401 | 403) =>
+        {
+            "The relay rejected this device. Check your registration."
+        }
+        _ => UNAVAILABLE,
+    })?;
     Ok(ws)
 }
 
@@ -129,6 +136,82 @@ fn relay_tls_sends_client_hello_without_panicking() {
 }
 
 #[test]
+fn relay_recovers_without_a_click() {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        use tokio_tungstenite::accept_async;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/connect", listener.local_addr().unwrap());
+        let device = "b".repeat(64);
+        let mut state = Front::new();
+        state.link = Some(Ok(false));
+        state.router = Some(Router::new().fallback(|| async { "ready" }));
+        let front = Arc::new(Mutex::new(state));
+        let app = gateway(front.clone(), Arc::default(), Arc::default());
+        let observed = front.clone();
+        let peer = tokio::spawn(async move {
+            let mut first = accept_async(listener.accept().await.unwrap().0).await.unwrap();
+            first.close(None).await.unwrap();
+            let mut second = accept_async(listener.accept().await.unwrap().0).await.unwrap();
+            while observed.lock().unwrap().link != Some(Ok(true)) {
+                tokio::task::yield_now().await;
+            }
+            let request = serde_json::json!({"device":"b".repeat(64),"id":"x".repeat(36),"method":"POST","path":"/mcp","headers":{},"body":"{}"});
+            second.send(Message::Text(request.to_string().into())).await.unwrap();
+            let response = second.next().await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(response.to_text().unwrap()).unwrap()["body"], "ready");
+        });
+        let host = tokio::spawn(supervise(url, Zeroizing::new("fixture".into()), device, app, front, |_,_,_| Ok(())));
+        tokio::time::timeout(Duration::from_secs(3),peer).await.expect("relay did not reconnect").unwrap();
+        host.abort();
+        assert!(host.await.unwrap_err().is_cancelled());
+    });
+}
+
+#[test]
+fn relay_retries_failed_proof_but_stops_on_identity_mismatch() {
+    use std::sync::atomic::AtomicUsize;
+    static CHECKS: AtomicUsize = AtomicUsize::new(0);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/connect", listener.local_addr().unwrap());
+            let front = Arc::new(Mutex::new(Front::new()));
+            front.lock().unwrap().link = Some(Ok(false));
+            let app = gateway(front.clone(), Arc::default(), Arc::default());
+            let host = tokio::spawn(supervise(
+                url,
+                Zeroizing::new("fixture".into()),
+                "b".repeat(64),
+                app,
+                front.clone(),
+                |_, _, _| {
+                    if CHECKS.fetch_add(1, SeqCst) == 0 {
+                        Err(OFFLINE)
+                    } else {
+                        Err(route::MISMATCH)
+                    }
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let _first = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                let _second = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                host.await.unwrap();
+            })
+            .await
+            .unwrap();
+            assert_eq!(CHECKS.load(SeqCst), 2);
+            assert_eq!(front.lock().unwrap().link, Some(Err(route::MISMATCH)));
+        });
+}
+
+#[test]
 fn frame_requires_matching_device() {
     let device = "a".repeat(64);
     let mut value = serde_json::json!({
@@ -142,17 +225,93 @@ fn frame_requires_matching_device() {
     assert!(serde_json::from_value::<Frame>(value).is_err());
 }
 
+// One owner for the socket. Keep the router, grants and ledger alive across reconnects.
+pub(super) async fn supervise(
+    url: String,
+    key: Zeroizing<String>,
+    device: String,
+    app: Router,
+    front: Arc<Mutex<Front>>,
+    probe: fn(&str, &str, &str) -> Result<(), Fault>,
+) {
+    let mut delay = Duration::ZERO;
+    loop {
+        let started = Instant::now();
+        let result = match connect(&url, &key).await {
+            Ok(ws) => tokio::select! {
+                _ = serve(ws, device.clone(), app.clone()) => Err(UNAVAILABLE),
+                result = verify_link(&device, &front, probe) => result,
+            },
+            Err(e) => Err(e),
+        };
+        let retry = result == Err(UNAVAILABLE);
+        {
+            let mut state = front.lock().unwrap();
+            state.proof = None;
+            if state.link == Some(Ok(true)) && started.elapsed() >= Duration::from_secs(10) {
+                delay = Duration::ZERO;
+            }
+            state.link = Some(if retry {
+                Ok(false)
+            } else {
+                result.map(|_| false)
+            });
+        }
+        if !retry {
+            return;
+        }
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        delay = (delay * 2).clamp(Duration::from_millis(250), Duration::from_secs(8));
+    }
+}
+
+async fn verify_link(
+    device: &str,
+    front: &Mutex<Front>,
+    probe: fn(&str, &str, &str) -> Result<(), Fault>,
+) -> Result<(), Fault> {
+    loop {
+        let (path, value) = front.lock().unwrap().challenge();
+        let path = format!("/d/{device}{path}");
+        let result =
+            tokio::task::spawn_blocking(move || probe(dotway_cloud::RELAY_ORIGIN, &path, &value))
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+        {
+            let mut state = front.lock().unwrap();
+            state.proof = None;
+            match result {
+                Ok(()) => state.link = Some(Ok(true)),
+                Err(route::MISMATCH) => return Err(route::MISMATCH),
+                Err(_) => return Err(UNAVAILABLE),
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
 pub(super) async fn serve(mut ws: Socket, device: String, app: Router) {
     let mut jobs = tokio::task::JoinSet::new();
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+    let mut awaiting_pong = false;
     loop {
         tokio::select! {
+        _=heartbeat.tick()=>{
+            if awaiting_pong || !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Ping(Default::default()))).await,Ok(Ok(()))){break;}
+            awaiting_pong = true;
+        },
         message=ws.next()=>match message {
+        Some(Ok(Message::Pong(_)))=>awaiting_pong=false,
         Some(Ok(Message::Text(text)))=>{
         let Ok(frame)=serde_json::from_str::<Frame>(&text) else {break;};
         if !frame.valid(&device) || jobs.len()>=16 {break;}
         jobs.spawn(frame.dispatch(app.clone()));
         },
-        Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue,
+        Some(Ok(Message::Ping(_)))=>continue,
         _=>break,
         },
         reply=jobs.join_next(),if !jobs.is_empty()=>{

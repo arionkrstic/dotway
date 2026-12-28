@@ -82,6 +82,7 @@ fn render_onboarding() {
         ("active", "Copy", ""),
         ("done", "Finish", ""),
         ("settings", "Tools", ""),
+        ("reconnecting", "Reconnecting…", ""),
         ("agent-done", "Connection successful!", ""),
         ("agent-waiting", "Copy a new prompt", ""),
         (
@@ -241,6 +242,7 @@ fn render_onboarding() {
                     | "update-check"
                     | "update-offer"
                     | "update-progress"
+                    | "reconnecting"
             ) {
                 cmd.args([
                     "--scene",
@@ -382,7 +384,7 @@ fn render_onboarding() {
             let width = if size == "360x640" { 360. } else { 520. };
             let scrollable_settings = matches!(
                 scenario,
-                "settings" | "settings-back" | "settings-bottom" | "update-check"
+                "settings" | "settings-back" | "settings-bottom" | "update-check" | "reconnecting"
             );
             let rect4 = |key: &str| {
                 let node = tree["elements"]

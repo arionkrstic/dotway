@@ -14,6 +14,7 @@ pub(crate) struct Health {
     pub stage: u8,
     pub failed: bool,
     pub online: bool,
+    pub reconnecting: bool,
     pub authorized: bool,
     pub subscribed: bool,
     pub local: bool,
@@ -533,6 +534,12 @@ pub fn app(bridge: Option<Box<dyn Bridge>>) -> App<Desktop> {
                 }
             }),
             ("settings", settings_scene),
+            ("reconnecting", |s| {
+                if rune::is_headless() {
+                    settings_scene(s);
+                    s.health.reconnecting = true;
+                }
+            }),
             ("update-offer", |s| {
                 if rune::is_headless() {
                     settings_scene(s);

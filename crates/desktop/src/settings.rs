@@ -418,6 +418,8 @@ impl Desktop {
 fn connection_status(s: &Desktop) -> Option<&'static str> {
     if !s.health.online {
         Some("Offline")
+    } else if s.health.reconnecting {
+        Some("Reconnecting…")
     } else if !s.health.authorized {
         Some("Sign-in required")
     } else if !s.health.subscribed {
@@ -1105,6 +1107,8 @@ mod tests {
             s.health.subscribed = bits & 4 != 0;
             assert_eq!(connection_status(&s).is_none(), bits == 7);
         }
+        s.health.reconnecting = true;
+        assert_eq!(connection_status(&s), Some("Reconnecting…"));
     }
     #[test]
     fn formats_release_version_dynamically() {

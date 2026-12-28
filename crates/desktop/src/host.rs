@@ -520,6 +520,7 @@ impl Bridge for Service {
                     custom: h.io.custom_profiles(),
                     tasks_available: h.io.prompts_available().unwrap_or(false),
                     online: gateway.is_some(),
+                    reconnecting: h.io.reconnecting(),
                     authorized: matches!(
                         state,
                         ViewState::AwaitSubscription

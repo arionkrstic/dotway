@@ -261,6 +261,8 @@ fn discovery(origin: &str) -> Router {
 }
 
 struct Front {
+    // None for direct routes. A replacement socket serves only the proof until verified.
+    link: Option<Result<bool, Fault>>,
     proof: Option<(String, String)>,
     router: Option<Router>,
     start: Instant,
@@ -269,6 +271,7 @@ struct Front {
 impl Front {
     fn new() -> Self {
         Self {
+            link: None,
             proof: None,
             router: None,
             start: Instant::now(),
@@ -286,6 +289,9 @@ impl Front {
             && req.uri().path() == path
         {
             return Err(([("cache-control", "no-store")], value.clone()).into_response());
+        }
+        if matches!(self.link, Some(Ok(false) | Err(_))) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
         }
         if self.start.elapsed() >= Duration::from_secs(1) {
             self.start = Instant::now();
@@ -382,12 +388,6 @@ impl Live {
     }
     fn verify(&mut self) -> Result<(), Fault> {
         let (path, value) = self.front.lock().unwrap().challenge();
-        let path = if self.address == dotway_cloud::RELAY_ORIGIN {
-            let id = &self.store.as_ref().ok_or(STORAGE)?.identity.id;
-            format!("/d/{id}{path}")
-        } else {
-            path
-        };
         let result = route::probe(&self.address, &path, &value);
         self.front.lock().unwrap().proof = None;
         result?;
@@ -419,8 +419,15 @@ impl Live {
                 "{}/d/{id}/connect",
                 self.address.replacen("https:", "wss:", 1)
             );
-            let ws = rt.block_on(relay::connect(&url, key))?;
-            self.server = Some(rt.spawn(relay::serve(ws, id, app)));
+            self.front.lock().unwrap().link = Some(Ok(false));
+            self.server = Some(rt.spawn(relay::supervise(
+                url,
+                Zeroizing::new(key.to_owned()),
+                id,
+                app,
+                self.front.clone(),
+                route::probe,
+            )));
             self.runtime = Some(rt);
             self.store = Some(store);
             return Ok(());
@@ -477,7 +484,13 @@ impl Live {
             confirmed,
         ))
     }
+    pub(super) fn reconnecting(&self) -> bool {
+        self.front.lock().unwrap().link == Some(Ok(false))
+    }
     fn running(&mut self) -> Result<(), Fault> {
+        if let Some(Err(e)) = self.front.lock().unwrap().link {
+            return Err(e);
+        }
         if self.cancel.load(SeqCst) || self.server.as_ref().is_none_or(|s| s.is_finished()) {
             return Err(STOPPED);
         }
@@ -511,6 +524,14 @@ impl Backend for Live {
             })?;
             }
             self.running()?;
+            let link = self.front.lock().unwrap().link;
+            if let Some(ready) = link {
+                if ready? {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
             match self.verify() {
                 Ok(()) => break,
                 Err(e) if e == route::MISMATCH || Instant::now() >= deadline => return Err(e),
@@ -565,7 +586,9 @@ impl Backend for Live {
     }
     fn start(&mut self, callback: &str) -> Result<(), Fault> {
         self.running()?;
-        self.verify()?;
+        if self.front.lock().unwrap().link.is_none() {
+            self.verify()?;
+        }
         let store = self.store.as_mut().ok_or(STORAGE)?;
         let gate = Arc::new(Gate {
             armed: AtomicBool::new(false),
@@ -608,6 +631,9 @@ impl Backend for Live {
     }
     fn health(&mut self) -> Result<(), Fault> {
         self.running()?;
+        if self.front.lock().unwrap().link.is_some() {
+            return Ok(());
+        }
         if self
             .verified
             .is_none_or(|t| t.elapsed() > Duration::from_secs(60))
