@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
     collections::HashSet,
     io::BufReader,
@@ -30,7 +30,8 @@ enum Claims<'a> {
 pub struct Client<'a> {
     child: Child,
     tx: SyncSender<Value>,
-    rx: Receiver<Value>,
+    rx: Receiver<Result<Value>>,
+    active_prompt: std::sync::Arc<AtomicU64>,
     ledger: Claims<'a>,
     shutdown: Option<std::sync::Arc<AtomicBool>>,
     binding: Binding,
@@ -132,6 +133,7 @@ struct Output {
     chunks: Vec<String>,
     bytes: usize,
     files: Vec<Attachment>,
+    file_bytes: usize,
 }
 
 impl Output {
@@ -153,19 +155,24 @@ impl Output {
             match block["type"].as_str() {
                 Some("text") => {
                     let text = block["text"].as_str().ok_or(Error::Invalid)?;
-                    self.bytes += text.len();
+                    self.bytes = self.bytes.checked_add(text.len()).ok_or(Error::Invalid)?;
                     if self.bytes > MAX as usize || self.chunks.len() >= 8192 {
                         return Err(Error::Invalid);
                     }
                     self.chunks.push(text.to_owned());
                 }
                 Some("image" | "audio" | "resource") if !replay => {
-                    let file = Attachment::from_acp(block, self.files.len())?;
+                    let remaining = MAX_ATTACHMENT_BYTES
+                        .checked_sub(self.file_bytes)
+                        .ok_or(Error::Invalid)?;
+                    let (file, size) = Attachment::from_acp_budget(
+                        block,
+                        self.files.len(),
+                        &self.files,
+                        remaining,
+                    )?;
+                    self.file_bytes += size;
                     self.files.push(file);
-                    if let Err(err) = Attachment::validate(&self.files) {
-                        self.files.pop();
-                        return Err(err);
-                    }
                 }
                 _ => {}
             }
@@ -259,10 +266,13 @@ impl<'a> Client<'a> {
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let (tx, requests) = mpsc::sync_channel(16);
         let (replies, rx) = mpsc::sync_channel(32);
+        let active_prompt = std::sync::Arc::new(AtomicU64::new(0));
+        let reader_prompt = active_prompt.clone();
         let mut c = Self {
             child,
             tx,
             rx,
+            active_prompt,
             ledger,
             shutdown,
             binding: a.binding,
@@ -281,15 +291,52 @@ impl<'a> Client<'a> {
         };
         thread::Builder::new().spawn(move || {
             while let Ok(v) = requests.recv() {
-                if write_frame(&mut input, &v).is_err() {
+                let max = if is_eligible_acp_prompt(&v) {
+                    MAX_ATTACHMENT_FRAME
+                } else {
+                    MAX
+                };
+                if write_frame_limit(&mut input, &v, max).is_err() {
                     break;
                 }
             }
         })?;
         thread::Builder::new().spawn(move || {
-            while let Ok(Some(v)) = frame(&mut output) {
-                if replies.send(v).is_err() {
-                    break;
+            let mut last_seq = 0u64;
+            let mut attachment_bytes = 0u64;
+            loop {
+                let seq = reader_prompt.load(Ordering::Acquire);
+                if seq != last_seq {
+                    last_seq = seq;
+                    attachment_bytes = 0;
+                }
+                let allow = seq != 0;
+                match read_frame_len(&mut output, allow, is_eligible_acp_update) {
+                    Ok(None) => break,
+                    Ok(Some((v, len))) => {
+                        if allow && is_eligible_acp_update(&v) {
+                            attachment_bytes = attachment_bytes.saturating_add(len);
+                            if attachment_bytes > MAX_ATTACHMENT_FRAME {
+                                let _ = replies.send(Err(Error::Invalid));
+                                break;
+                            }
+                        }
+                        if allow && v.get("method").is_none() && v["id"].as_u64() == Some(seq) {
+                            let _ = reader_prompt.compare_exchange(
+                                seq,
+                                0,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                        }
+                        if replies.send(Ok(v)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = replies.send(Err(err));
+                        break;
+                    }
                 }
             }
         })?;
@@ -308,6 +355,7 @@ impl<'a> Client<'a> {
         Ok(c)
     }
     fn close(&mut self) {
+        self.active_prompt.store(0, Ordering::Release);
         if !self.closed {
             self.closed = true;
             let _ = self.child.kill();
@@ -386,7 +434,8 @@ impl<'a> Client<'a> {
                 wait
             };
             let v = match self.rx.recv_timeout(slice) {
-                Ok(v) => v,
+                Ok(Ok(v)) => v,
+                Ok(Err(err)) => return Err(err),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => return Err(Error::Disconnected),
             };
@@ -565,14 +614,21 @@ impl<'a> Client<'a> {
             direction: Direction::ToAgent,
             request: request.into(),
         })?;
-        let end = self.start(
+        self.active_prompt.store(self.seq + 1, Ordering::Release);
+        let end = match self.start(
             "session/prompt",
             json!({
                 "sessionId": s,
                 "prompt": prompt,
                 "_meta": {"dotbridge/requestId":request}
             }),
-        )?;
+        ) {
+            Ok(end) => end,
+            Err(err) => {
+                self.active_prompt.store(0, Ordering::Release);
+                return Err(err);
+            }
+        };
         self.cancelling = false;
         self.pending = Some((s.into(), end));
         Ok(())
@@ -599,6 +655,7 @@ impl<'a> Client<'a> {
         let (s, end) = self.pending.clone().ok_or(Error::Stale)?;
         let result = self.receive(end, Some(&s), cancel);
         self.pending = None;
+        self.active_prompt.store(0, Ordering::Release);
         let (r, output) = result?;
         Ok(Turn {
             chunks: output.chunks,
@@ -820,5 +877,89 @@ mod tests {
         let rows = vec![json!({"cwd":"here","sessionId":"a"}); 4097];
         let result = Client::list_pages(json!("here"), |_| Ok(json!({"sessions":rows})));
         assert_eq!(result, Err(Error::Invalid));
+    }
+
+    #[test]
+    fn output_accepts_25_mib_aggregate_attachments_and_keeps_text_bound() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let quarter = MAX_ATTACHMENT_BYTES / 4;
+        let part = STANDARD.encode(vec![7u8; quarter]);
+        let mut output = Output::default();
+        for i in 0..4 {
+            let block = attachment(&format!("f{i}.bin"), "application/octet-stream", &part).acp();
+            let params = json!({"sessionId":"s","update":{
+                "sessionUpdate":"agent_message_chunk","content":block
+            }});
+            output.collect(&params, "s", false).unwrap();
+        }
+        assert_eq!(output.files.len(), 4);
+        assert_eq!(output.file_bytes, MAX_ATTACHMENT_BYTES);
+
+        let extra = attachment("f4.bin", "application/octet-stream", "aGk=").acp();
+        let params = json!({"sessionId":"s","update":{
+            "sessionUpdate":"agent_message_chunk","content":extra
+        }});
+        assert_eq!(output.collect(&params, "s", false), Err(Error::Invalid));
+        assert_eq!(output.files.len(), 4);
+
+        let mut over = Output::default();
+        let big = attachment(
+            "a.bin",
+            "application/octet-stream",
+            &STANDARD.encode(vec![1u8; quarter * 2]),
+        )
+        .acp();
+        let big_params =
+            json!({"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":big}});
+        over.collect(&big_params, "s", false).unwrap();
+        let over_one = attachment(
+            "b.bin",
+            "application/octet-stream",
+            &STANDARD.encode(vec![2u8; quarter * 2 + 1]),
+        )
+        .acp();
+        let over_params = json!({"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":over_one}});
+        assert_eq!(over.collect(&over_params, "s", false), Err(Error::Invalid));
+        assert_eq!(over.files.len(), 1);
+
+        let caps =
+            PromptCapabilities::parse(&json!({"promptCapabilities":{"embeddedContext":true}}));
+        let ok_files: Vec<_> = (0..4)
+            .map(|i| attachment(&format!("p{i}.bin"), "application/octet-stream", &part))
+            .collect();
+        assert_eq!(caps.blocks("hi", &ok_files).unwrap().len(), 5);
+        let mut bad_files = ok_files;
+        bad_files[3].data = STANDARD.encode(vec![7u8; quarter + 1]);
+        assert_eq!(caps.blocks("hi", &bad_files), Err(Error::Invalid));
+
+        let text_update = json!({"sessionId":"s","update":{
+            "sessionUpdate":"agent_message_chunk",
+            "content":{"type":"text","text":"x".repeat(MAX as usize + 1)}
+        }});
+        assert_eq!(
+            output.collect(&text_update, "s", false),
+            Err(Error::Invalid)
+        );
+
+        assert!(is_eligible_acp_prompt(&json!({
+            "jsonrpc":"2.0","id":1,"method":"session/prompt",
+            "params":{"sessionId":"s","prompt":[attachment("x.bin","application/octet-stream","aGk=").acp()]}
+        })));
+        assert!(!is_eligible_acp_prompt(&json!({
+            "jsonrpc":"2.0","id":1,"method":"session/prompt",
+            "params":{"sessionId":"s","prompt":[{"type":"text","text":"hi"}]}
+        })));
+        assert!(is_eligible_acp_update(&json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":attachment("x.bin","application/octet-stream","aGk=").acp()}}
+        })));
+        assert!(!is_eligible_acp_update(&json!({
+            "jsonrpc":"2.0","id":1,"method":"session/update",
+            "params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":attachment("x.bin","application/octet-stream","aGk=").acp()}}
+        })));
+        assert!(!is_eligible_acp_update(&json!({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","content":attachment("x.bin","application/octet-stream","aGk=").acp()}}
+        })));
     }
 }

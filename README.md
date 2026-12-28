@@ -79,7 +79,7 @@ Open **Settings → Agent permissions** and turn on **Share files with Dot**. Th
 
 Dot can call `read_app_file` on the original request, then `reply_to_app` with `return_files: [0]` or new inline files. For a task in another approved ACP agent, check `agent_capabilities` first. Sharing does not grant task access. The recipient must support the content type. A client that only displays text may not show attachments.
 
-Up to four files per message, 256 KiB combined. Dot’s tool calls must fit in 128 KiB including text and base64, so keep new files sent by Dot small. [File formats and limits](crates/cloud/README.md#file-sharing).
+Up to four files per message, 25 MiB combined. Dot can transfer large files in chunks or forward originals by reference. Connected agents may have lower limits. [File formats and limits](crates/cloud/README.md#file-sharing).
 
 ### Dot → Hermes
 

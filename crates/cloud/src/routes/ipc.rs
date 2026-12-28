@@ -1,4 +1,5 @@
 use super::*;
+use a::Dot as _;
 use aes_gcm::aead::Payload;
 use std::{
     io::{self, BufRead, Read, Write},
@@ -6,6 +7,104 @@ use std::{
     thread,
     time::Instant,
 };
+
+const MAX_FRAME: usize = 1024 * 1024;
+const MAX_NORMAL_PIPE: usize = 2 * 1024 * 1024;
+const MAX_ATTACHMENT_FRAME: usize = 36 * 1024 * 1024;
+const _: () =
+    assert!(a::MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 + 2 * 1024 * 1024 <= MAX_ATTACHMENT_FRAME);
+
+fn is_valid_id(id: &Value) -> bool {
+    id.is_i64() || id.is_u64() || id.is_string()
+}
+
+fn is_attachment_block(block: &Value) -> bool {
+    match block["type"].as_str() {
+        Some("image" | "audio") => block["data"].is_string(),
+        Some("resource") => {
+            let r = &block["resource"];
+            r["blob"].is_string() || r["text"].is_string()
+        }
+        _ => false,
+    }
+}
+
+fn eligible_request_bytes(line: &[u8]) -> bool {
+    if line.len() > MAX_ATTACHMENT_FRAME || line.last() != Some(&b'\n') {
+        return false;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+        return false;
+    };
+    if v["jsonrpc"] != "2.0" || !is_valid_id(&v["id"]) {
+        return false;
+    }
+    match v["method"].as_str() {
+        Some("tools/call") => {
+            v["params"]["name"] == "message_dot"
+                && v["params"]["arguments"]["files"]
+                    .as_array()
+                    .is_some_and(|a| {
+                        (1..=4).contains(&a.len())
+                            && a.iter()
+                                .all(|item| item.is_object() && item["data"].is_string())
+                    })
+        }
+        Some("session/prompt") => v["params"]["prompt"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(is_attachment_block)),
+        _ => false,
+    }
+}
+
+fn is_eligible_mcp_response(v: &Value) -> bool {
+    v["jsonrpc"] == "2.0"
+        && is_valid_id(&v["id"])
+        && v.get("error").is_none()
+        && v["result"]["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(is_attachment_block))
+}
+
+fn is_eligible_acp_update(v: &Value) -> bool {
+    v["jsonrpc"] == "2.0"
+        && v.get("id").is_none()
+        && v["method"] == "session/update"
+        && v["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+        && match &v["params"]["update"]["content"] {
+            Value::Array(items) => items.iter().any(is_attachment_block),
+            block => is_attachment_block(block),
+        }
+}
+
+fn valid_reply_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    if bytes.len() > MAX_ATTACHMENT_FRAME || bytes.last() != Some(&b'\n') {
+        return false;
+    }
+    if bytes.len() <= MAX_FRAME {
+        return true;
+    }
+    let mut saw_attachment = false;
+    let need_marker = bytes.len() > MAX_NORMAL_PIPE;
+    for line in bytes[..bytes.len() - 1].split(|&b| b == b'\n') {
+        let large = line.len() + 1 > MAX_FRAME;
+        if !large && (!need_marker || saw_attachment) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            return false;
+        };
+        let eligible = is_eligible_mcp_response(&v) || is_eligible_acp_update(&v);
+        if large && !eligible {
+            return false;
+        }
+        saw_attachment |= eligible;
+    }
+    !need_marker || saw_attachment
+}
 
 #[derive(Clone, Copy)]
 pub enum Protocol {
@@ -51,7 +150,7 @@ impl Host {
         {
             return Err(Error::Denied);
         }
-        self.cloud.update(|l| p.check(l))?;
+        self.cloud.read(|l| p.check(l))?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| Error::Storage)?;
         listener.set_nonblocking(true).map_err(|_| Error::Storage)?;
         let port = listener.local_addr().map_err(|_| Error::Storage)?.port();
@@ -145,9 +244,21 @@ impl Local {
             profile: Arc::downgrade(&self.p),
         };
         while !self.stopped() {
-            let input = pipe.receive()?;
+            // Permission can change while the client is idle. Sample it when
+            // the length arrives, before allocating the encrypted frame.
+            let input = pipe.receive_bounded(|| {
+                if permissions.send && client.files_enabled() {
+                    MAX_ATTACHMENT_FRAME
+                } else {
+                    MAX_NORMAL_PIPE
+                }
+            })?;
+            let allow_in = permissions.send && client.files_enabled();
             // Status-only side channel. Never count a wake-up as delivery of a reply.
             if let Some(raw) = input.strip_prefix(b"\0wait:") {
+                if input.len() > 256 {
+                    return Err(invalid());
+                }
                 let key = std::str::from_utf8(raw).map_err(|_| invalid())?;
                 if !matches!(self.mode, Protocol::Mcp) || !permissions.history || !watch_key(key) {
                     return Err(invalid());
@@ -158,7 +269,7 @@ impl Local {
                 };
                 let ready = self
                     .cloud
-                    .update(|l| {
+                    .read(|l| {
                         self.check(l, &scope)?;
                         let session = self.session(&scope);
                         let e = l
@@ -176,12 +287,13 @@ impl Local {
                             }))
                     })
                     .map_err(|_| invalid())?;
-                pipe.send(&[u8::from(ready)])?;
+                pipe.send_limit(&[u8::from(ready)], 1)?;
                 continue;
             }
             if self.stopped()
                 || input.last() != Some(&b'\n')
                 || input[..input.len() - 1].contains(&b'\n')
+                || (input.len() > MAX_FRAME && !(allow_in && eligible_request_bytes(&input)))
             {
                 return Err(invalid());
             }
@@ -192,8 +304,19 @@ impl Local {
             if self.stopped() {
                 break;
             }
-            pipe.send(&output)?;
-            if pipe.receive()? != b"flushed" {
+            let allow_out = (permissions.send || permissions.history) && client.files_enabled();
+            if output.len() > MAX_NORMAL_PIPE && !(allow_out && valid_reply_bytes(&output)) {
+                return Err(invalid());
+            }
+            pipe.send_limit(
+                &output,
+                if allow_out {
+                    MAX_ATTACHMENT_FRAME
+                } else {
+                    MAX_NORMAL_PIPE
+                },
+            )?;
+            if pipe.receive_limit(7)? != b"flushed" {
                 return Err(invalid());
             }
             if let Some(id) = client.delivery.lock().map_err(|_| invalid())?.take()
@@ -221,7 +344,7 @@ impl Local {
             return Err(a::Error::Denied);
         }
         self.cloud
-            .update(|l| {
+            .read(|l| {
                 self.check(l, s)?;
                 let session = self.session(s);
                 let entries = l
@@ -269,7 +392,7 @@ impl a::Dot for Local {
             return Err(a::Error::Denied);
         }
         self.cloud
-            .update(|l| {
+            .read(|l| {
                 self.p.check(l)?;
                 let prefix = format!("{}:", b.agent);
                 Ok(l.routing
@@ -301,7 +424,7 @@ impl a::Dot for Local {
         }
         self.resume(s)?;
         self.cloud
-            .update(|l| {
+            .read(|l| {
                 self.check(l, s)?;
                 let session = self.session(s);
                 let mut turns = Vec::new();
@@ -350,7 +473,7 @@ impl a::Dot for Local {
             return Err(a::Error::Denied);
         }
         self.cloud
-            .update(|l| {
+            .read(|l| {
                 self.check(l, s)?;
                 let key = format!("{}:{}", s.binding.agent, s.session);
                 if !l.routing.local_sessions.contains(&key) {
@@ -372,7 +495,7 @@ impl a::Dot for Local {
             return Err(a::Error::Denied);
         }
         self.cloud
-            .update(|l| {
+            .read(|l| {
                 self.check(l, s)?;
                 if !self.files_enabled() {
                     return Err(Error::Denied);
@@ -410,7 +533,7 @@ impl a::Dot for Local {
         loop {
             let reply = self
                 .cloud
-                .update(|l| {
+                .read(|l| {
                     self.check(l, s)?;
                     Ok(l.inbox
                         .iter()
@@ -491,11 +614,11 @@ impl Pipe {
             seq: 0,
         };
         if server {
-            pipe.receive()?;
-            pipe.send(&[])?;
+            pipe.receive_limit(0)?;
+            pipe.send_limit(&[], 0)?;
         } else {
-            pipe.send(&[])?;
-            pipe.receive()?;
+            pipe.send_limit(&[], 0)?;
+            pipe.receive_limit(0)?;
         }
         pipe.stream
             .set_read_timeout(Some(Duration::from_secs(if server { 3600 } else { 120 })))?;
@@ -508,7 +631,14 @@ impl Pipe {
         self.seq += 1;
         data
     }
+    #[cfg(test)]
     fn send(&mut self, msg: &[u8]) -> io::Result<()> {
+        self.send_limit(msg, MAX_NORMAL_PIPE)
+    }
+    fn send_limit(&mut self, msg: &[u8], max: usize) -> io::Result<()> {
+        if msg.len() > max {
+            return Err(invalid());
+        }
         let nonce = rand::random::<[u8; 12]>();
         let aad = self.aad(true);
         let bytes = self
@@ -519,11 +649,18 @@ impl Pipe {
         self.stream.write_all(&nonce)?;
         self.stream.write_all(&bytes)
     }
+    #[cfg(test)]
     fn receive(&mut self) -> io::Result<Vec<u8>> {
+        self.receive_limit(MAX_NORMAL_PIPE)
+    }
+    fn receive_limit(&mut self, max: usize) -> io::Result<Vec<u8>> {
+        self.receive_bounded(|| max)
+    }
+    fn receive_bounded(&mut self, limit: impl FnOnce() -> usize) -> io::Result<Vec<u8>> {
         let mut len = [0; 4];
         self.stream.read_exact(&mut len)?;
         let len = u32::from_be_bytes(len) as usize;
-        if len > 2 * 1024 * 1024 + 16 {
+        if len > limit().saturating_add(16) {
             return Err(invalid());
         }
         let mut nonce = [0; 12];
@@ -564,8 +701,8 @@ pub fn wait_reply(ticket: &[u8], key: &str) -> io::Result<()> {
     let mut delay = Duration::from_millis(250);
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(86400) {
-        pipe.send(frame.as_bytes())?;
-        match pipe.receive()?.as_slice() {
+        pipe.send_limit(frame.as_bytes(), 256)?;
+        match pipe.receive_limit(1)?.as_slice() {
             [1] => return Ok(()),
             [0] => thread::sleep(delay),
             _ => return Err(invalid()),
@@ -583,15 +720,376 @@ pub fn stdio(ticket: &[u8]) -> io::Result<()> {
     let mut output = io::stdout().lock();
     loop {
         let mut line = vec![];
-        if input.by_ref().take(1048577).read_until(b'\n', &mut line)? == 0 {
+        if input
+            .by_ref()
+            .take(MAX_ATTACHMENT_FRAME as u64 + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
             return Ok(());
         }
-        if line.len() > 1048576 || line.last() != Some(&b'\n') {
+        if line.len() > MAX_ATTACHMENT_FRAME || line.last() != Some(&b'\n') {
             return Err(invalid());
         }
-        pipe.send(&line)?;
-        output.write_all(&pipe.receive()?)?;
+        let large = line.len() > MAX_FRAME;
+        if large && !eligible_request_bytes(&line) {
+            return Err(invalid());
+        }
+        pipe.send_limit(
+            &line,
+            if large {
+                MAX_ATTACHMENT_FRAME
+            } else {
+                MAX_FRAME
+            },
+        )?;
+        let reply = pipe.receive_limit(MAX_ATTACHMENT_FRAME)?;
+        if !valid_reply_bytes(&reply) {
+            return Err(invalid());
+        }
+        output.write_all(&reply)?;
         output.flush()?;
-        pipe.send(b"flushed")?;
+        pipe.send_limit(b"flushed", 7)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct OkTransport;
+    impl Transport for OkTransport {
+        fn post(&self, w: Webhook) -> Result<crate::Response> {
+            let v: Value = serde_json::from_slice(&w.body).map_err(|_| Error::Invalid)?;
+            Ok(crate::Response {
+                status: 200,
+                body: json!({"challenge": v["challenge"]}),
+            })
+        }
+    }
+
+    #[test]
+    fn frame_eligibility_and_old_bounds() {
+        let large = "A".repeat(MAX_FRAME + 16);
+        let mcp_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"message_dot","arguments":{
+                    "requestId":"r","text":"hi",
+                    "files":[{"name":"f.bin","mimeType":"application/octet-stream","data":large}]
+                }}
+            })
+        );
+        assert!(eligible_request_bytes(mcp_req.as_bytes()));
+
+        let acp_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"session/prompt",
+                "params":{"sessionId":"s","prompt":[
+                    {"type":"text","text":"hi"},
+                    {"type":"resource","resource":{"uri":"dotway://attachment/f.bin","blob":large}}
+                ]}
+            })
+        );
+        assert!(eligible_request_bytes(acp_req.as_bytes()));
+
+        for bad in [
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":large}})
+            ),
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bridge_history","arguments":{"limit":1,"x":large}}})
+            ),
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"message_dot","arguments":{"requestId":"r","text":large}}})
+            ),
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"message_dot","arguments":{"requestId":"r","text":large,"files":[]}}})
+            ),
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s","prompt":[{"type":"text","text":large}]}})
+            ),
+        ] {
+            assert!(!eligible_request_bytes(bad.as_bytes()));
+        }
+
+        let mcp_resp = format!(
+            "{}\n",
+            json!({
+                "jsonrpc":"2.0","id":1,
+                "result":{"content":[{"type":"text","text":"ok"},{"type":"image","mimeType":"image/png","data":large}]}
+            })
+        );
+        assert!(valid_reply_bytes(mcp_resp.as_bytes()));
+
+        // Four 400 KiB decoded files (< 1 MiB per line, > 2 MiB combined).
+        let medium = STANDARD.encode(vec![5u8; 400 * 1024]);
+        let mut combined = format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}})
+        );
+        for _ in 0..4 {
+            combined.push_str(&format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"resource","resource":{"uri":"dotway://attachment/a.bin","blob":medium}}}}})
+            ));
+        }
+        combined.push_str(&format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}})
+        ));
+        assert!(combined.len() > MAX_NORMAL_PIPE);
+        assert!(valid_reply_bytes(combined.as_bytes()));
+
+        // > 2 MiB text-only multi-line response is rejected.
+        let mut text_only = String::new();
+        for _ in 0..4 {
+            text_only.push_str(&format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x".repeat(600 * 1024)}}}})
+            ));
+        }
+        assert!(text_only.len() > MAX_NORMAL_PIPE);
+        assert!(!valid_reply_bytes(text_only.as_bytes()));
+
+        // Single > 1 MiB non-attachment line is rejected.
+        let big_ping = format!("{}\n", json!({"jsonrpc":"2.0","id":1,"result":{"x":large}}));
+        assert!(!valid_reply_bytes(big_ping.as_bytes()));
+    }
+
+    #[test]
+    fn pipe_transfers_25_mib_attachment_and_keeps_normal_bound() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key = [9u8; 32];
+        let payload = format!(
+            "{}\n",
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"message_dot","arguments":{
+                    "requestId":"r","text":"big",
+                    "files":[{"name":"big.bin","mimeType":"application/octet-stream","data":STANDARD.encode(vec![3u8; a::MAX_ATTACHMENT_BYTES])}]
+                }}
+            })
+        );
+        assert!(payload.len() > MAX_NORMAL_PIPE);
+        assert!(payload.len() <= MAX_ATTACHMENT_FRAME);
+
+        let expected = payload.clone();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut pipe = Pipe::connect(stream, key, true).unwrap();
+            let got = pipe.receive_limit(MAX_ATTACHMENT_FRAME).unwrap();
+            assert_eq!(got, expected.as_bytes());
+            assert!(pipe.send_limit(&got, MAX_ATTACHMENT_FRAME).is_ok());
+            assert!(pipe.send(&vec![0u8; MAX_NORMAL_PIPE + 1]).is_err());
+            assert!(
+                pipe.send_limit(&vec![0u8; MAX_ATTACHMENT_FRAME + 1], MAX_ATTACHMENT_FRAME)
+                    .is_err()
+            );
+        });
+
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let mut client = Pipe::connect(stream, key, false).unwrap();
+        assert!(
+            client
+                .send_limit(payload.as_bytes(), MAX_ATTACHMENT_FRAME)
+                .is_ok()
+        );
+        let echoed = client.receive_limit(MAX_ATTACHMENT_FRAME).unwrap();
+        assert_eq!(echoed, payload.as_bytes());
+        assert!(client.send(&vec![0u8; MAX_NORMAL_PIPE + 1]).is_err());
+        assert!(client.receive().is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn local_serve_enforces_file_access_and_transfers_large_attachment() {
+        let cloud = Cloud::open(
+            Path::new(":memory:"),
+            Config {
+                endpoint: Endpoint::new(
+                    "https://bridge.example",
+                    "https://chatgpt.com/connector_platform_oauth_redirect",
+                )
+                .unwrap(),
+                owner: "owner".into(),
+                client_id: "fixture".into(),
+                client_secret: "x".repeat(32),
+                key: [4u8; 32],
+                approve: Arc::new(|_| false),
+            },
+            Arc::new(OkTransport),
+        )
+        .unwrap();
+        cloud
+            .update(|l| {
+                l.subs.insert(
+                    "sub1".into(),
+                    Destination {
+                        generation: "g1".into(),
+                        info: Subscription {
+                            id: "sub1".into(),
+                            channel: "default".into(),
+                            expires_ms: now() + 60_000,
+                        },
+                        url: "https://receiver.example/hook".into(),
+                        key: vec![7; 32],
+                        verified: now(),
+                        previous: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        let policy = json!({
+            "owner":"owner",
+            "profiles":[{"id":"client-big","channel":"default","workspace":std::env::temp_dir(),"dot":{"send":true,"history":true}}]
+        });
+        let host = cloud
+            .desktop_routes(policy.to_string().as_bytes(), Arc::new(|| true))
+            .unwrap();
+        cloud
+            .update(|l| {
+                l.grants.insert(
+                    hash("fixture"),
+                    Grant {
+                        kind: "access".into(),
+                        scope: "events:read messages:reply".into(),
+                        expires: now() + 60_000,
+                        challenge: String::new(),
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        cloud.set_local_access(true);
+        let ipc = host.listen("client-big", Protocol::Mcp).unwrap();
+        let ticket: Ticket = serde_json::from_slice(ipc.ticket()).unwrap();
+
+        let connect = || {
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, ticket.port)).unwrap();
+            let mut pipe = Pipe::connect(stream, ticket.key, false).unwrap();
+            let init = format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})
+            );
+            pipe.send_limit(init.as_bytes(), MAX_FRAME).unwrap();
+            let _ = pipe.receive_limit(MAX_FRAME).unwrap();
+            pipe.send_limit(b"flushed", 7).unwrap();
+            let ready = format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+            );
+            pipe.send_limit(ready.as_bytes(), MAX_FRAME).unwrap();
+            assert!(pipe.receive_limit(MAX_FRAME).unwrap().is_empty());
+            pipe.send_limit(b"flushed", 7).unwrap();
+            pipe
+        };
+
+        // 2 MiB decoded (~2.67 MiB base64 > MAX_NORMAL_PIPE).
+        let raw = vec![11u8; 2 * 1024 * 1024];
+        let encoded = STANDARD.encode(&raw);
+        let msg = format!(
+            "{}\n",
+            json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"message_dot","arguments":{
+                    "requestId":"big-req","text":"check",
+                    "files":[{"name":"blob.bin","mimeType":"application/octet-stream","data":encoded}]
+                }}
+            })
+        );
+
+        // Sharing off rejects > 1 MiB attachment request.
+        cloud.set_file_access(false);
+        let mut denied_pipe = connect();
+        assert!(
+            denied_pipe
+                .send_limit(msg.as_bytes(), MAX_ATTACHMENT_FRAME)
+                .is_err()
+                || denied_pipe.receive_limit(MAX_ATTACHMENT_FRAME).is_err()
+        );
+
+        // Sharing on still rejects > 1 MiB ping.
+        cloud.set_file_access(true);
+        let big_ping = format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":3,"method":"ping","params":{"p":"x".repeat(MAX_FRAME + 16)}})
+        );
+        let mut ping_pipe = connect();
+        assert!(
+            ping_pipe
+                .send_limit(big_ping.as_bytes(), MAX_ATTACHMENT_FRAME)
+                .is_err()
+                || ping_pipe.receive_limit(MAX_ATTACHMENT_FRAME).is_err()
+        );
+
+        // Sharing on accepts > MAX_NORMAL_PIPE attachment request and reply.
+        let mut ok_pipe = connect();
+        let reply_cloud = cloud.clone();
+        let responder = thread::spawn(move || {
+            for _ in 0..200 {
+                let done =
+                    reply_cloud
+                        .update(|l| {
+                            let Some(e) = l.entries.iter_mut().find(|e| {
+                                e.key == "big-req" && e.receipt.status == Status::Admitted
+                            }) else {
+                                return Ok(false);
+                            };
+                            let id = e.receipt.request_id.clone();
+                            let sent = e.exchange.as_ref().unwrap().sent.clone();
+                            e.exchange.as_mut().unwrap().reply = sent;
+                            e.receipt.status = Status::Complete;
+                            l.inbox.push(Incoming {
+                                key: String::new(),
+                                taken: false,
+                                message: Message {
+                                    kind: Kind::Final,
+                                    request_id: Some(id),
+                                    channel: "default".into(),
+                                    text: "echoed".into(),
+                                    metadata: json!({}),
+                                },
+                            });
+                            Ok(true)
+                        })
+                        .unwrap();
+                if done {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("request was not admitted");
+        });
+        ok_pipe
+            .send_limit(msg.as_bytes(), MAX_ATTACHMENT_FRAME)
+            .unwrap();
+        let reply = ok_pipe.receive_limit(MAX_ATTACHMENT_FRAME).unwrap();
+        assert!(reply.len() > MAX_NORMAL_PIPE);
+        assert!(valid_reply_bytes(&reply));
+        let v: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(v["result"]["content"][1]["resource"]["blob"], encoded);
+        ok_pipe.send_limit(b"flushed", 7).unwrap();
+        responder.join().unwrap();
+        drop(ok_pipe);
+        for _ in 0..100 {
+            let delivered = cloud
+                .update(|l| Ok(l.entries.iter().any(|e| e.key == "big-req" && e.delivered)))
+                .unwrap();
+            if delivered {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("delivery flag not recorded");
     }
 }

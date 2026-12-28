@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt::{self, Write};
 
-const LIMIT: usize = 256 * 1024;
+const LIMIT: usize = crate::MAX_ATTACHMENT_BYTES;
 const ENCODED: usize = LIMIT.div_ceil(3) * 4;
+// Four files summing to LIMIT decoded can add at most 8 bytes before ceil(/3)*4.
+const MAX_ENCODED_TOTAL: usize = ENCODED + 8;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -69,15 +71,41 @@ impl Attachment {
             .as_array()
             .filter(|a| (1..=4).contains(&a.len()))
             .ok_or(Error::Invalid)?;
+        let mut total_encoded = 0usize;
         let mut files = Vec::new();
         for item in items {
-            if !item.is_object() || item["data"].as_str().is_none_or(|s| s.len() > ENCODED) {
-                return Err(Error::Invalid);
-            }
+            let data = item
+                .as_object()
+                .and_then(|o| o.get("data"))
+                .and_then(Value::as_str)
+                .filter(|s| s.len() <= ENCODED)
+                .ok_or(Error::Invalid)?;
+            total_encoded = total_encoded
+                .checked_add(data.len())
+                .filter(|&n| n <= MAX_ENCODED_TOTAL)
+                .ok_or(Error::Invalid)?;
             files.push(Self::deserialize(item).map_err(|_| Error::Invalid)?);
         }
         Self::validate(&files)?;
         Ok(files)
+    }
+
+    fn validate_one(file: &Self, existing: &[Self], remaining: usize) -> Result<usize> {
+        if existing.len() >= 4
+            || !safe_name(&file.name)
+            || !safe_mime(&file.mime_type)
+            || existing
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case(&file.name))
+            || file.data.is_empty()
+            || file.data.len() > ENCODED
+        {
+            return Err(Error::Invalid);
+        }
+        // STANDARD requires canonical padding and zero trailing bits.
+        let bytes = STANDARD.decode(&file.data).map_err(|_| Error::Invalid)?;
+        remaining.checked_sub(bytes.len()).ok_or(Error::Invalid)?;
+        Ok(bytes.len())
     }
 
     pub fn validate(files: &[Self]) -> Result<()> {
@@ -86,19 +114,8 @@ impl Attachment {
         }
         let mut remaining = LIMIT;
         for (i, file) in files.iter().enumerate() {
-            if !safe_name(&file.name)
-                || !safe_mime(&file.mime_type)
-                || files[..i]
-                    .iter()
-                    .any(|f| f.name.eq_ignore_ascii_case(&file.name))
-                || file.data.is_empty()
-                || file.data.len() > ENCODED
-            {
-                return Err(Error::Invalid);
-            }
-            // STANDARD requires canonical padding and zero trailing bits.
-            let bytes = STANDARD.decode(&file.data).map_err(|_| Error::Invalid)?;
-            remaining = remaining.checked_sub(bytes.len()).ok_or(Error::Invalid)?;
+            let size = Self::validate_one(file, &files[..i], remaining)?;
+            remaining -= size;
         }
         Ok(())
     }
@@ -134,6 +151,19 @@ impl Attachment {
     }
 
     pub fn from_acp(block: &Value, index: usize) -> Result<Self> {
+        Self::from_acp_budget(block, index, &[], LIMIT).map(|(file, _)| file)
+    }
+
+    pub(crate) fn from_acp_budget(
+        block: &Value,
+        index: usize,
+        existing: &[Self],
+        remaining: usize,
+    ) -> Result<(Self, usize)> {
+        if existing.len() >= 4 {
+            return Err(Error::Invalid);
+        }
+        let max_encoded = remaining.div_ceil(3) * 4;
         let (source, mime, data) = match block["type"].as_str() {
             Some(kind @ ("image" | "audio")) => {
                 let mime = block["mimeType"].as_str().ok_or(Error::Invalid)?;
@@ -147,17 +177,17 @@ impl Attachment {
                 }
                 let data = block["data"]
                     .as_str()
-                    .filter(|s| s.len() <= ENCODED)
+                    .filter(|s| s.len() <= max_encoded)
                     .ok_or(Error::Invalid)?;
                 (block, mime, data.to_owned())
             }
             Some("resource") => {
                 let r = &block["resource"];
                 let (default, data) = match (r.get("text"), r.get("blob")) {
-                    (Some(Value::String(s)), None) if s.len() <= LIMIT => {
+                    (Some(Value::String(s)), None) if s.len() <= remaining => {
                         ("text/plain", STANDARD.encode(s))
                     }
-                    (None, Some(Value::String(s))) if s.len() <= ENCODED => {
+                    (None, Some(Value::String(s))) if s.len() <= max_encoded => {
                         ("application/octet-stream", s.clone())
                     }
                     _ => return Err(Error::Invalid),
@@ -198,13 +228,13 @@ impl Attachment {
             mime_type: mime.into(),
             data,
         };
-        Self::validate(std::slice::from_ref(&file))?;
-        Ok(file)
+        let size = Self::validate_one(&file, existing, remaining)?;
+        Ok((file, size))
     }
 
     pub fn schema() -> Value {
         json!({"type":"array","minItems":1,"maxItems":4,
-        "description":"Inline files with unique plain filenames, at most 256 KiB decoded in total.",
+        "description":"Inline files with unique plain filenames, at most 25 MiB decoded in total.",
         "items":{"type":"object","additionalProperties":false,"required":["name","mimeType","data"],
             "properties":{
                 "name":{"type":"string","minLength":1,"maxLength":255},
@@ -260,15 +290,91 @@ mod tests {
 
     #[test]
     fn decoded_budget_is_shared() {
+        let quarter = crate::MAX_ATTACHMENT_BYTES / 4;
         let mut files: Vec<_> = (0..4)
             .map(|i| Attachment {
-                data: STANDARD.encode(vec![0; 65536]),
+                data: STANDARD.encode(vec![0; quarter]),
                 ..file(&i.to_string(), "application/octet-stream")
             })
             .collect();
         assert_eq!(Attachment::validate(&files), Ok(()));
-        files[3].data = STANDARD.encode(vec![0; 65537]);
+        files[3].data = STANDARD.encode(vec![0; quarter + 1]);
         assert_eq!(Attachment::validate(&files), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn twenty_five_mib_aggregate_padding_schema_and_acp() {
+        assert_eq!(LIMIT, 25 * 1024 * 1024);
+        assert_eq!(ENCODED, 34_952_536);
+        assert_eq!(MAX_ENCODED_TOTAL, 34_952_544);
+        let schema = Attachment::schema();
+        assert!(schema["description"].as_str().unwrap().contains("25 MiB"));
+        assert_eq!(schema["items"]["properties"]["data"]["maxLength"], ENCODED);
+
+        let max_padded = vec![
+            Attachment {
+                data: STANDARD.encode([1u8]),
+                ..file("a.bin", "application/octet-stream")
+            },
+            Attachment {
+                data: STANDARD.encode([2u8]),
+                ..file("b.bin", "application/octet-stream")
+            },
+            Attachment {
+                data: STANDARD.encode([3u8]),
+                ..file("c.bin", "application/octet-stream")
+            },
+            Attachment {
+                data: STANDARD.encode(vec![4u8; LIMIT - 3]),
+                ..file("d.bin", "application/octet-stream")
+            },
+        ];
+        assert_eq!(
+            max_padded.iter().map(|f| f.data.len()).sum::<usize>(),
+            MAX_ENCODED_TOTAL
+        );
+        assert_eq!(
+            Attachment::parse(Some(&json!(max_padded))),
+            Ok(max_padded.clone())
+        );
+        let mut over = max_padded;
+        over[3].data = STANDARD.encode(vec![4u8; LIMIT - 2]);
+        assert_eq!(Attachment::parse(Some(&json!(over))), Err(Error::Invalid));
+
+        let huge_encoded = "A".repeat(ENCODED);
+        let four_huge = json!([
+            {"name":"a","mimeType":"application/octet-stream","data":huge_encoded},
+            {"name":"b","mimeType":"application/octet-stream","data":huge_encoded},
+            {"name":"c","mimeType":"application/octet-stream","data":huge_encoded},
+            {"name":"d","mimeType":"application/octet-stream","data":huge_encoded}
+        ]);
+        assert_eq!(Attachment::parse(Some(&four_huge)), Err(Error::Invalid));
+
+        let ok_text =
+            json!({"type":"resource","resource":{"uri":"file:///a.txt","text":"a".repeat(LIMIT)}});
+        assert!(Attachment::from_acp(&ok_text, 0).is_ok());
+        let bad_text = json!({"type":"resource","resource":{"uri":"file:///a.txt","text":"a".repeat(LIMIT + 1)}});
+        assert_eq!(Attachment::from_acp(&bad_text, 0), Err(Error::Invalid));
+
+        let ok_img =
+            json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(vec![0u8; LIMIT])});
+        assert!(Attachment::from_acp(&ok_img, 0).is_ok());
+        let bad_img = json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(vec![0u8; LIMIT + 1])});
+        assert_eq!(Attachment::from_acp(&bad_img, 0), Err(Error::Invalid));
+
+        let first = file("dup.txt", "text/plain");
+        assert_eq!(
+            Attachment::from_acp_budget(&first.acp(), 0, std::slice::from_ref(&first), LIMIT),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            Attachment::from_acp_budget(&first.acp(), 0, &vec![first.clone(); 4], LIMIT),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            Attachment::from_acp_budget(&first.acp(), 0, &[], 1),
+            Err(Error::Invalid)
+        );
     }
 
     #[test]

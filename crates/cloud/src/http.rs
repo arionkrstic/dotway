@@ -123,7 +123,14 @@ async fn authorize(State(c): State<Cloud>, Query(a): Query<Auth>) -> Response {
     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 impl Ledger {
-    fn grant(&mut self, value: &str, kind: &str, scope: &str, ttl: i64, challenge: String) {
+    pub(super) fn grant(
+        &mut self,
+        value: &str,
+        kind: &str,
+        scope: &str,
+        ttl: i64,
+        challenge: String,
+    ) {
         self.grants.retain(|_, g| g.expires > now());
         self.grants.insert(
             hash(value),

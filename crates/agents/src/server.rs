@@ -15,19 +15,33 @@ fn chunk(out: &mut Vec<u8>, session: &str, kind: &str, text: &str) -> Result<()>
 }
 
 fn content_chunk(out: &mut Vec<u8>, session: &str, kind: &str, content: Value) -> Result<()> {
-    write_frame(
+    let max = if is_attachment_block(&content) {
+        MAX_ATTACHMENT_FRAME
+    } else {
+        MAX
+    };
+    write_frame_limit(
         out,
         &json!({"jsonrpc":"2.0","method":"session/update","params":{
             "sessionId":session,"update":{"sessionUpdate":kind,"content":content}
         }}),
+        max,
     )?;
-    if out.len() as u64 > MAX {
+    if out.len() as u64 > max {
         return Err(Error::Invalid);
     }
     Ok(())
 }
 fn mcp_reply(text: &str, files: &[Attachment]) -> Result<Value> {
     Attachment::validate(files)?;
+    if !files.is_empty()
+        && serde_json::to_vec(&json!({"content":[{"type":"text","text":text}]}))
+            .map_err(|_| Error::Invalid)?
+            .len() as u64
+            >= MAX
+    {
+        return Err(Error::Invalid);
+    }
     let mut content = vec![json!({"type":"text","text":text})];
     content.extend(files.iter().map(Attachment::mcp));
     Ok(json!({"content":content}))
@@ -77,7 +91,19 @@ impl Server {
             }
             Mode::Acp(b, _) => b.check()?,
         }
-        while let Some(q) = frame(&mut input)? {
+        let mode_mcp = matches!(self.mode, Mode::Mcp(_));
+        loop {
+            let allow_attachments = self.ready && self.policy.send && dot.files_enabled();
+            let Some((q, _)) = read_frame_len(&mut input, allow_attachments, |v| {
+                if mode_mcp {
+                    is_eligible_mcp_request(v)
+                } else {
+                    is_eligible_acp_prompt(v)
+                }
+            })?
+            else {
+                break;
+            };
             let id = &q["id"];
             let Some(m) = q["method"].as_str().filter(|_| q["jsonrpc"] == "2.0") else {
                 write_frame(
@@ -109,10 +135,34 @@ impl Server {
                 Err(Error::Denied) => failure(id, -32003, "Not permitted"),
                 Err(_) => failure(id, -32603, "Transport failed"),
             };
+            let eligible_reply = mode_mcp
+                && dot.files_enabled()
+                && q["method"] == "tools/call"
+                && matches!(
+                    q["params"]["name"].as_str(),
+                    Some("message_dot" | "bridge_receipt")
+                )
+                && is_eligible_mcp_response(&reply);
+            let reply_max = if eligible_reply {
+                MAX_ATTACHMENT_FRAME
+            } else {
+                MAX
+            };
+            let reply_bytes = serde_json::to_vec(&reply).map_err(|_| Error::Invalid)?;
+            if reply_bytes.len() as u64 >= reply_max {
+                return Err(Error::Invalid);
+            }
             if reply.get("error").is_none() {
+                if !update.is_empty()
+                    && update.len() as u64 + reply_bytes.len() as u64 + 1 > MAX_ATTACHMENT_FRAME
+                {
+                    return Err(Error::Invalid);
+                }
                 output.write_all(&update)?;
             }
-            write_frame(&mut output, &reply)?;
+            output.write_all(&reply_bytes)?;
+            output.write_all(b"\n")?;
+            output.flush()?;
         }
         Ok(())
     }
@@ -243,6 +293,18 @@ impl Server {
                                 .unwrap_or_else(|_| Value::String(text.clone()));
                             let mut result = mcp_reply(&text, &files)?;
                             result["structuredContent"] = json!({"record":record});
+                            if !files.is_empty() {
+                                let base = json!({
+                                    "content":[{"type":"text","text":text}],
+                                    "structuredContent":{"record":record}
+                                });
+                                if serde_json::to_vec(&base).map_err(|_| Error::Invalid)?.len()
+                                    as u64
+                                    >= MAX
+                                {
+                                    return Err(Error::Invalid);
+                                }
+                            }
                             Ok(result)
                         }
                         "bridge_search" => {
@@ -399,14 +461,25 @@ impl Server {
                     let blocks = p["prompt"].as_array().ok_or(Error::Invalid)?;
                     let mut text = String::new();
                     let mut files = Vec::new();
+                    let mut file_bytes = 0usize;
                     for (index, block) in blocks.iter().enumerate() {
                         match block["type"].as_str() {
                             Some("text") => {
-                                text.push_str(block["text"].as_str().ok_or(Error::Invalid)?);
+                                let part = block["text"].as_str().ok_or(Error::Invalid)?;
+                                if text.len().saturating_add(part.len()) > 65536 {
+                                    return Err(Error::Invalid);
+                                }
+                                text.push_str(part);
                             }
                             Some("image" | "audio" | "resource") => {
                                 require(dot.files_enabled())?;
-                                files.push(Attachment::from_acp(block, index)?);
+                                let remaining = MAX_ATTACHMENT_BYTES
+                                    .checked_sub(file_bytes)
+                                    .ok_or(Error::Invalid)?;
+                                let (file, size) =
+                                    Attachment::from_acp_budget(block, index, &files, remaining)?;
+                                file_bytes += size;
+                                files.push(file);
                             }
                             _ => return Err(Error::Invalid),
                         }
@@ -650,5 +723,304 @@ mod tests {
                 assert_eq!(db.claims.get(), 2);
             }
         }
+    }
+
+    #[test]
+    fn mcp_and_acp_support_25_mib_aggregate_attachments_and_keep_old_bounds() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::cell::RefCell;
+
+        struct BigFake {
+            enabled: bool,
+            claims: Cell<usize>,
+            stored: RefCell<Vec<Attachment>>,
+            receipt_text: RefCell<String>,
+        }
+        impl Ledger for BigFake {
+            fn claim(&self, _: Key) -> Result<()> {
+                self.claims.set(self.claims.get() + 1);
+                Ok(())
+            }
+        }
+        impl Dot for BigFake {
+            fn files_enabled(&self) -> bool {
+                self.enabled
+            }
+            fn open(&self, _: &Binding) -> Result<String> {
+                Ok("s".into())
+            }
+            fn message(&self, _: &Scope, _: &str, _: &str) -> Result<String> {
+                Ok("ok".into())
+            }
+            fn message_with_files(
+                &self,
+                _: &Scope,
+                _: &str,
+                _: &str,
+                files: &[Attachment],
+            ) -> Result<(String, Vec<Attachment>)> {
+                *self.stored.borrow_mut() = files.to_vec();
+                Ok(("echo".into(), files.to_vec()))
+            }
+            fn reply_files(&self, _: &Scope, _: &str) -> Result<Vec<Attachment>> {
+                Ok(self.stored.borrow().clone())
+            }
+            fn receipt(&self, _: &Scope, _: &str) -> Result<String> {
+                Ok(self.receipt_text.borrow().clone())
+            }
+            fn history(&self, _: &Scope, _: usize) -> Result<Vec<String>> {
+                Ok(vec!["x".repeat(MAX as usize)])
+            }
+        }
+
+        let quarter = MAX_ATTACHMENT_BYTES / 4;
+        let files: Vec<Attachment> = (0..4)
+            .map(|i| Attachment {
+                name: format!("part-{i}.bin"),
+                mime_type: "application/octet-stream".into(),
+                data: STANDARD.encode(vec![i as u8; quarter]),
+            })
+            .collect();
+        let db = BigFake {
+            enabled: true,
+            claims: Cell::new(0),
+            stored: RefCell::new(Vec::new()),
+            receipt_text: RefCell::new(r#"{"status":"Complete"}"#.into()),
+        };
+
+        let init_mcp = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+        let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        let list = json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}});
+        let send_big = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"message_dot","arguments":{"requestId":"r1","text":"big","files":files}}});
+        let receipt_req = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bridge_receipt","arguments":{"requestId":"r1"}}});
+
+        let cwd = std::env::temp_dir();
+        let make_mcp = |policy: Permissions| {
+            Server::mcp(
+                Scope {
+                    binding: Binding {
+                        owner: "owner".into(),
+                        agent: "agent".into(),
+                        cwd: cwd.clone(),
+                    },
+                    session: "s".into(),
+                },
+                policy,
+            )
+        };
+        let mut mcp = make_mcp(Permissions {
+            send: true,
+            history: true,
+            ..Permissions::default()
+        });
+        let input = format!("{init_mcp}\n{ready}\n{list}\n{send_big}\n{receipt_req}\n");
+        let mut out = Vec::new();
+        mcp.serve_frames(&db, &db, input.as_bytes(), &mut out)
+            .unwrap();
+        let mut reader = out.as_slice();
+        assert!(frame(&mut reader).unwrap().unwrap()["result"].is_object());
+        let tools = frame(&mut reader).unwrap().unwrap();
+        assert_eq!(
+            tools["result"]["tools"][0]["inputSchema"]["properties"]["files"],
+            Attachment::schema()
+        );
+        let (sent_reply, _) = read_frame_len(&mut reader, true, is_eligible_mcp_response)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent_reply["id"], 3);
+        assert_eq!(sent_reply["result"]["content"].as_array().unwrap().len(), 5);
+        let (rcpt_reply, _) = read_frame_len(&mut reader, true, is_eligible_mcp_response)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rcpt_reply["id"], 4);
+        assert_eq!(rcpt_reply["result"]["content"].as_array().unwrap().len(), 5);
+        assert!(reader.is_empty());
+        assert_eq!(db.claims.get(), 1);
+
+        // History-only MCP server can still return a 25 MiB bridge_receipt reply.
+        let mut ro_mcp = make_mcp(Permissions {
+            history: true,
+            ..Permissions::default()
+        });
+        let mut ro_out = Vec::new();
+        let ro_in = format!("{init_mcp}\n{ready}\n{receipt_req}\n");
+        ro_mcp
+            .serve_frames(&db, &db, ro_in.as_bytes(), &mut ro_out)
+            .unwrap();
+        let mut ro_reader = ro_out.as_slice();
+        assert!(frame(&mut ro_reader).unwrap().unwrap()["result"].is_object());
+        let (ro_rcpt, _) = read_frame_len(&mut ro_reader, true, is_eligible_mcp_response)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ro_rcpt["result"]["content"].as_array().unwrap().len(), 5);
+
+        // Oversized non-attachment receipt text is still rejected even with files present.
+        *db.receipt_text.borrow_mut() =
+            format!(r#"{{"pad":"{}"}}"#, "x".repeat(MAX as usize / 2 + 1024));
+        let mut bad_rcpt_out = Vec::new();
+        ro_mcp
+            .serve_frames(
+                &db,
+                &db,
+                format!("{receipt_req}\n").as_bytes(),
+                &mut bad_rcpt_out,
+            )
+            .unwrap();
+        let bad_rcpt = frame(&mut bad_rcpt_out.as_slice()).unwrap().unwrap();
+        assert_eq!(bad_rcpt["error"]["code"], -32602);
+        *db.receipt_text.borrow_mut() = r#"{"status":"Complete"}"#.into();
+
+        // 25 MiB + 1 byte fails before claim.
+        let mut too_big = files.clone();
+        too_big[3].data = STANDARD.encode(vec![3u8; quarter + 1]);
+        let bad_send = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"message_dot","arguments":{"requestId":"r2","text":"big","files":too_big}}});
+        let mut bad_out = Vec::new();
+        mcp.serve_frames(&db, &db, format!("{bad_send}\n").as_bytes(), &mut bad_out)
+            .unwrap();
+        assert_eq!(
+            frame(&mut bad_out.as_slice()).unwrap().unwrap()["error"]["code"],
+            -32602
+        );
+        assert_eq!(db.claims.get(), 1);
+
+        // Non-attachment > 1 MiB frames and text-only messages stay rejected.
+        let big_text = "x".repeat(MAX as usize + 1);
+        for line in [
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":6,"method":"ping","params":{"p":big_text}})
+            ),
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bridge_history","arguments":{"limit":1,"p":big_text}}})
+            ),
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"message_dot","arguments":{"requestId":"r3","text":big_text}}})
+            ),
+        ] {
+            assert_eq!(
+                mcp.serve_frames(&db, &db, line.as_bytes(), &mut Vec::new()),
+                Err(Error::Invalid)
+            );
+        }
+        // > 1 MiB text combined with a small file still fails.
+        let mixed_big = format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"message_dot","arguments":{"requestId":"r4","text":big_text,"files":[image()]}}})
+        );
+        let mut mixed_out = Vec::new();
+        mcp.serve_frames(&db, &db, mixed_big.as_bytes(), &mut mixed_out)
+            .unwrap();
+        assert_eq!(
+            frame(&mut mixed_out.as_slice()).unwrap().unwrap()["error"]["code"],
+            -32602
+        );
+        assert_eq!(db.claims.get(), 1);
+
+        // Sharing off rejects > 1 MiB attachment frame at frame reader.
+        let off_db = BigFake {
+            enabled: false,
+            claims: Cell::new(0),
+            stored: RefCell::new(Vec::new()),
+            receipt_text: RefCell::new("{}".into()),
+        };
+        assert_eq!(
+            mcp.serve_frames(
+                &off_db,
+                &off_db,
+                format!("{send_big}\n").as_bytes(),
+                &mut Vec::new()
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(off_db.claims.get(), 0);
+
+        // ACP 25 MiB aggregate prompt & reply updates.
+        let mut acp = Server::acp(
+            Binding {
+                owner: "owner".into(),
+                agent: "agent".into(),
+                cwd: cwd.clone(),
+            },
+            Permissions {
+                send: true,
+                history: true,
+                ..Permissions::default()
+            },
+        );
+        let init_acp =
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}});
+        let mut acp_out = Vec::new();
+        acp.serve_frames(&db, &db, format!("{init_acp}\n").as_bytes(), &mut acp_out)
+            .unwrap();
+        if let Mode::Acp(_, current) = &mut acp.mode {
+            *current = Some("s".into());
+        }
+        let mut blocks = vec![json!({"type":"text","text":"acp-big"})];
+        blocks.extend(files.iter().map(Attachment::acp));
+        let acp_prompt = json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"s","prompt":blocks}});
+        acp_out.clear();
+        acp.serve_frames(&db, &db, format!("{acp_prompt}\n").as_bytes(), &mut acp_out)
+            .unwrap();
+        assert!(acp_out.len() as u64 <= MAX_ATTACHMENT_FRAME);
+        let mut acp_reader = acp_out.as_slice();
+        let text_frame = frame(&mut acp_reader).unwrap().unwrap();
+        assert_eq!(text_frame["params"]["update"]["content"]["text"], "echo");
+        for i in 0..4 {
+            let (file_frame, _) = read_frame_len(&mut acp_reader, true, is_eligible_acp_update)
+                .unwrap()
+                .unwrap();
+            assert_eq!(file_frame["params"]["update"]["content"], files[i].acp());
+        }
+        let end_frame = frame(&mut acp_reader).unwrap().unwrap();
+        assert_eq!(end_frame["result"]["stopReason"], "end_turn");
+        assert!(acp_reader.is_empty());
+        assert_eq!(db.claims.get(), 2);
+
+        // ACP rejects 25 MiB + 1 byte without claiming, and > 64 KiB text with file.
+        let mut bad_blocks = vec![json!({"type":"text","text":"acp-big"})];
+        bad_blocks.extend(too_big.iter().map(Attachment::acp));
+        let bad_acp = json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s","prompt":bad_blocks}});
+        acp_out.clear();
+        acp.serve_frames(&db, &db, format!("{bad_acp}\n").as_bytes(), &mut acp_out)
+            .unwrap();
+        assert_eq!(
+            frame(&mut acp_out.as_slice()).unwrap().unwrap()["error"]["code"],
+            -32602
+        );
+        let big_text_acp = json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"s","prompt":[{"type":"text","text":"a".repeat(65537)},image().acp()]}});
+        acp_out.clear();
+        acp.serve_frames(
+            &db,
+            &db,
+            format!("{big_text_acp}\n").as_bytes(),
+            &mut acp_out,
+        )
+        .unwrap();
+        assert_eq!(
+            frame(&mut acp_out.as_slice()).unwrap().unwrap()["error"]["code"],
+            -32602
+        );
+        assert_eq!(db.claims.get(), 2);
+
+        // ACP rejects > 1 MiB text-only prompt and > 1 MiB prompt when sharing is off.
+        let text_only_acp = format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"s","prompt":[{"type":"text","text":big_text}]}})
+        );
+        assert_eq!(
+            acp.serve_frames(&db, &db, text_only_acp.as_bytes(), &mut Vec::new()),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            acp.serve_frames(
+                &off_db,
+                &off_db,
+                format!("{acp_prompt}\n").as_bytes(),
+                &mut Vec::new()
+            ),
+            Err(Error::Invalid)
+        );
     }
 }

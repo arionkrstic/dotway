@@ -241,7 +241,7 @@ struct Inner {
     local_access: std::sync::atomic::AtomicBool,
     dot_access: std::sync::atomic::AtomicBool,
     config: Config,
-    db: Mutex<Connection>,
+    db: Mutex<(Connection, Option<(i64, Ledger)>)>,
     routes: Mutex<std::sync::Weak<routes::Routes>>,
     transport: Arc<dyn Transport>,
 }
@@ -273,7 +273,7 @@ impl Cloud {
             local_access: std::sync::atomic::AtomicBool::new(true),
             dot_access: std::sync::atomic::AtomicBool::new(true),
             config,
-            db: Mutex::new(db),
+            db: Mutex::new((db, None)),
             routes: Mutex::default(),
             transport,
         }));
@@ -286,12 +286,43 @@ impl Cloud {
         })?;
         Ok(cloud)
     }
+    // Chunk reads and receipt polls must not re-encode the entire journal.
+    // Local writes refresh the snapshot after commit; SQLite's data_version
+    // detects commits on other connections. Always recheck time-based access.
+    fn read<T>(&self, f: impl FnOnce(&Ledger) -> Result<T>) -> Result<T> {
+        {
+            let mut store = self.0.db.lock().map_err(|_| Error::Storage)?;
+            let (db, snapshot) = &mut *store;
+            if let Some((version, ledger)) = snapshot {
+                let tx = db.transaction().map_err(|_| Error::Storage)?;
+                let current: i64 = tx
+                    .pragma_query_value(None, "data_version", |r| r.get(0))
+                    .map_err(|_| Error::Storage)?;
+                let time = now();
+                if *version == current
+                    && !ledger.entries.iter().any(|e| {
+                        e.exchange
+                            .as_ref()
+                            .is_some_and(|x| x.until != 0 && x.until <= time)
+                    })
+                {
+                    return f(ledger);
+                }
+            }
+        }
+        self.update(|ledger| f(ledger))
+    }
     // Encrypted snapshot for the bounded desktop pilot. Commit before any irreversible I/O.
     fn update<T>(&self, f: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
         use rusqlite::OptionalExtension;
         let mut db = self.0.db.lock().map_err(|_| Error::Storage)?;
+        let (db, snapshot) = &mut *db;
+        *snapshot = None;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| Error::Storage)?;
+        let version = tx
+            .pragma_query_value(None, "data_version", |r| r.get(0))
             .map_err(|_| Error::Storage)?;
         let cipher = Aes256Gcm::new((&self.0.config.key).into());
         let data: Option<Vec<u8>> = tx
@@ -314,6 +345,7 @@ impl Cloud {
         let result = f(&mut ledger)?;
         let raw = serde_json::to_vec(&ledger).map_err(|_| Error::Storage)?;
         if raw == original {
+            *snapshot = Some((version, ledger));
             return Ok(result);
         }
         let nonce = rand::random::<[u8; 12]>();
@@ -326,11 +358,12 @@ impl Cloud {
         tx.execute("INSERT OR REPLACE INTO cloud VALUES(1,?)", [data])
             .map_err(|_| Error::Storage)?;
         tx.commit().map_err(|_| Error::Storage)?;
+        *snapshot = Some((version, ledger));
         Ok(result)
     }
     /// Whether an unexpired access or refresh token exists (not subscription status).
     pub fn unused_registration(&self) -> Result<bool> {
-        self.update(|l| {
+        self.read(|l| {
             Ok(l.grants.is_empty()
                 && l.subs.is_empty()
                 && l.entries.is_empty()
@@ -339,14 +372,14 @@ impl Cloud {
         })
     }
     pub fn authorized(&self) -> Result<bool> {
-        self.update(|l| {
+        self.read(|l| {
             Ok(l.grants
                 .values()
                 .any(|g| g.kind != "code" && g.expires > now()))
         })
     }
     pub fn agent_grant(&self) -> Result<bool> {
-        self.update(|l| {
+        self.read(|l| {
             Ok(l.grants.values().any(|g| {
                 g.kind != "code"
                     && g.expires > now()
@@ -356,10 +389,10 @@ impl Cloud {
     }
     /// Opaque local identity, including expired subscriptions awaiting renewal.
     pub fn renewal_binding(&self) -> Result<Option<String>> {
-        self.update(|l| Ok(l.renewal_binding()))
+        self.read(|l| Ok(l.renewal_binding()))
     }
     pub fn subscriptions(&self) -> Result<Vec<Subscription>> {
-        self.update(|l| {
+        self.read(|l| {
             Ok(l.subs
                 .values()
                 .filter(|d| d.info.expires_ms > now())
@@ -376,7 +409,7 @@ impl Cloud {
         &self,
         probe: Option<(&str, &str)>,
     ) -> Result<(BridgeHealth, std::collections::BTreeSet<String>, bool)> {
-        self.update(|l| {
+        self.read(|l| {
             let mut h = BridgeHealth::default();
             let mut clients = std::collections::BTreeSet::new();
             let mut confirmed = false;
@@ -413,7 +446,11 @@ impl Cloud {
     }
     pub fn disconnect(&self) -> Result<()> {
         self.set_file_access(false);
+        let routes = self.0.routes.lock().map_err(|_| Error::Storage)?.upgrade();
         self.update(|l| {
+            if let Some(routes) = routes {
+                *routes.staging.lock().map_err(|_| Error::Storage)? = files::Staging::default();
+            }
             l.grants.clear();
             l.subs.clear();
             Ok(())
@@ -438,7 +475,7 @@ impl Cloud {
         })
     }
     pub fn receipt(&self, s: &Session, key: &str) -> Result<Option<Receipt>> {
-        self.update(|l| {
+        self.read(|l| {
             self.check(l, s)?;
             Ok(l.entries
                 .iter()
@@ -469,6 +506,7 @@ impl Cloud {
         let files = local_files.unwrap_or_default();
         Attachment::validate(files).map_err(|_| Error::Invalid)?;
         let id = format!("req_{}", random());
+        let routes = self.0.routes.lock().map_err(|_| Error::Storage)?.upgrade();
         let (receipt, post) = self.update(|l| {
             check(l)?;
             self.check(l, s)?;
@@ -504,9 +542,14 @@ impl Cloud {
                 if exchange.is_none() || !self.local_access_enabled() {
                     return Err(Error::Denied);
                 }
-                l.check_capacity(files)?;
+                let staged = if let Some(routes) = &routes {
+                    let mut staging = routes.staging.lock().map_err(|_| Error::Storage)?;
+                    staging.prune(now());
+                    staging.encoded_bytes()
+                } else { 0 };
+                l.check_capacity_with(files, staged)?;
                 json!({"files":files.iter().map(Attachment::summary).collect::<Vec<_>>(),
-                    "read":"Call read_app_file with request_id and zero-based index."})
+                    "read":"Call read_app_file with request_id and zero-based index. For chunks, pass next_offset as offset until null. Use return_files to send originals back."})
             };
             let event = format!("evt_{}", random());
             let payload = json!({

@@ -1,6 +1,14 @@
-//! Bounded, request-bound inline files. Kept inside the encrypted journal;
-//! no file system paths, external URLs or unscoped blob IDs.
+//! Bounded, request-bound inline and chunked files. No file system paths,
+//! external URLs or unscoped blob IDs.
 use super::*;
+mod staging;
+#[cfg(test)]
+pub(super) use staging::CHUNK_RAW_BYTES;
+pub(super) use staging::{
+    AgentResultInput, CHUNK_ENCODED_MAX, MAX_ENCODED_BYTES, MAX_INLINE_RESPONSE_BYTES,
+    MAX_UPLOAD_RAW_BYTES, ReplyMode, Staging, UploadSpec, attachment_encoded_bytes,
+    fits_inline_read, parse_upload_chunk, parse_uploaded_files, read_file_chunk, read_text_chunk,
+};
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Exchange {
@@ -25,6 +33,9 @@ impl Exchange {
             reply: vec![],
         }
     }
+    pub(super) fn binding(&self) -> &str {
+        &self.binding
+    }
     fn live(&self, binding: &str) -> bool {
         self.until > now() && self.binding == binding
     }
@@ -38,19 +49,34 @@ impl Exchange {
 }
 
 impl Ledger {
-    pub(super) fn check_capacity(&self, extra: &[Attachment]) -> Result<()> {
-        let used: usize = self
-            .entries
+    pub(super) fn encoded_file_bytes(&self) -> usize {
+        self.entries
             .iter()
             .filter_map(|e| e.exchange.as_ref())
             .flat_map(|x| x.sent.iter().chain(&x.reply))
-            .chain(extra)
-            .map(|f| f.data.len() + f.name.len() + f.mime_type.len())
-            .sum();
-        if used > 16 * 1024 * 1024 {
+            .map(attachment_encoded_bytes)
+            .fold(0usize, usize::saturating_add)
+    }
+    pub(super) fn check_capacity_with(
+        &self,
+        extra: &[Attachment],
+        other_encoded: usize,
+    ) -> Result<()> {
+        let extra_bytes = extra
+            .iter()
+            .map(attachment_encoded_bytes)
+            .fold(0usize, usize::saturating_add);
+        let used = self
+            .encoded_file_bytes()
+            .saturating_add(other_encoded)
+            .saturating_add(extra_bytes);
+        if used > MAX_ENCODED_BYTES {
             return Err(Error::Invalid);
         }
         Ok(())
+    }
+    pub(super) fn check_capacity(&self, extra: &[Attachment]) -> Result<()> {
+        self.check_capacity_with(extra, 0)
     }
     pub(super) fn live_exchange<'a>(&self, e: &'a Entry) -> Option<&'a Exchange> {
         e.exchange.as_ref().filter(|x| {
@@ -62,6 +88,12 @@ impl Ledger {
 }
 
 pub(super) fn reply_payload(args: &Value, sent: &[Attachment]) -> Result<Vec<Attachment>> {
+    let mode_count = usize::from(args.get("files").is_some())
+        + usize::from(args.get("return_files").is_some())
+        + usize::from(args.get("uploaded_files").is_some());
+    if mode_count > 1 || args.get("uploaded_files").is_some() {
+        return Err(Error::Invalid);
+    }
     let Some(indices) = args.get("return_files") else {
         return Attachment::parse(args.get("files")).map_err(|_| Error::Invalid);
     };
@@ -118,9 +150,33 @@ mod tests {
             json!({"return_files":[0,0]}),
             json!({"return_files":[]}),
             json!({"return_files":[0],"files":sent}),
+            json!({"return_files":[0],"uploaded_files":["notes.txt"]}),
+            json!({"files":sent,"uploaded_files":["notes.txt"]}),
+            json!({"uploaded_files":["notes.txt"]}),
             json!({"files":[{"path":"notes.txt"}]}),
         ] {
             assert!(reply_payload(&args, &sent).is_err());
         }
+    }
+
+    #[test]
+    fn capacity_counts_ledger_and_staging_against_128mib() {
+        let ledger = Ledger::default();
+        assert!(ledger.check_capacity_with(&[], MAX_ENCODED_BYTES).is_ok());
+        assert_eq!(
+            ledger.check_capacity_with(&[], MAX_ENCODED_BYTES + 1),
+            Err(Error::Invalid)
+        );
+        let f = file();
+        let f_len = attachment_encoded_bytes(&f);
+        assert!(
+            ledger
+                .check_capacity_with(&[f.clone()], MAX_ENCODED_BYTES - f_len)
+                .is_ok()
+        );
+        assert_eq!(
+            ledger.check_capacity_with(&[f], MAX_ENCODED_BYTES - f_len + 1),
+            Err(Error::Invalid)
+        );
     }
 }

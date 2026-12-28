@@ -55,7 +55,7 @@ checks as `load` and discards replay chunks rather than returning them as a repl
 
 Use [Server::stdio] on a dedicated process's stdin/stdout, or [Server::serve]
 with injected buffered input and output. Pass a [Dot] and [Ledger] implementation.
-One server per connection. Newline-delimited JSON-RPC 2.0, 1 MiB maximum frame;
+One server per connection. Newline-delimited JSON-RPC 2.0, 1 MiB for regular frames, up to 36 MiB for attachment frames (25 MiB decoded per message);
 malformed JSON or oversized frames terminate the stream. Keep stdout protocol-only.
 
 - [Server::mcp] binds one trusted [Scope]. After initialize and

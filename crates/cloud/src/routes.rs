@@ -123,6 +123,7 @@ impl Profile {
                 "agent_read" | "agent_search" | "agent_semantic_search" => p.load && p.history,
                 "agent_new" => p.create,
                 "agent_send" => tasks && p.send,
+                "agent_result" => tasks && p.send,
                 "agent_cancel" => tasks && p.cancel && p.send,
                 _ => false,
             }
@@ -130,6 +131,7 @@ impl Profile {
 }
 pub(super) struct Routes {
     profiles: BTreeMap<String, Arc<Profile>>,
+    pub(super) staging: Mutex<files::Staging>,
 }
 /// Keep alive for the desktop lifetime. Dropping invalidates the local listeners.
 pub struct Host {
@@ -330,7 +332,10 @@ impl Cloud {
             }
             Ok(())
         })?;
-        let routes = Arc::new(Routes { profiles });
+        let routes = Arc::new(Routes {
+            profiles,
+            staging: Mutex::default(),
+        });
         *guard = Arc::downgrade(&routes);
         Ok(Host {
             cloud: self.clone(),
@@ -404,7 +409,7 @@ impl a::Ledger for Claims {
             })
     }
 }
-const ACTIONS: [(&str, &str, &[&str]); 11] = [
+const ACTIONS: [(&str, &str, &[&str]); 12] = [
     (
         "agent_capabilities",
         "Check negotiated actions for an approved ACP adapter or native reader. Does not create a session or send a prompt.",
@@ -452,8 +457,13 @@ const ACTIONS: [(&str, &str, &[&str]); 11] = [
     ),
     (
         "agent_send",
-        "Prompt an approved session. Reuse request on retry. Check agent_capabilities before attaching inline files or forwarding all attachments from app_request_id with permission. Keep requests under 128 KiB.",
+        "Prompt an approved session. Reuse request on retry. Check agent_capabilities before attaching inline files or forwarding all attachments from app_request_id with permission. Keep requests under 128 KiB. Oversized outputs return result_id for chunked retrieval with agent_result.",
         &["session", "request", "text"],
+    ),
+    (
+        "agent_result",
+        "Read one bounded chunk of an oversized agent_send result using its result_id. Omit index for UTF-8 text chunks; supply zero-based index for base64 file chunks (at most 73728 raw bytes).",
+        &["result_id"],
     ),
     (
         "agent_cancel",
@@ -478,6 +488,10 @@ pub(super) fn catalog(result: &mut Value) -> Result<()> {
             props["files"] = Attachment::schema();
             props["app_request_id"] = json!({"type":"string","minLength":1,"description":"Forward all original files from this app request instead of providing files."});
         }
+        if name == "agent_result" {
+            props["index"] = json!({"type":"integer","minimum":0,"maximum":3,"description":"Zero-based output file index. Omit to read output text chunks."});
+            props["offset"] = json!({"type":"integer","minimum":0,"description":"Byte offset (UTF-8 char boundary for text; raw byte offset for files). Defaults to 0."});
+        }
         let mut required = vec!["profile"];
         for field in fields {
             props[*field] = json!({"type":"string","minLength":1});
@@ -497,13 +511,13 @@ fn is_search(name: &str) -> bool {
 // Take the routes lock before entering Cloud::update, as attach() does.
 // Both Dot's token and the originating local profile must still be live.
 impl Routes {
-    fn exchange<'a>(
+    fn exchange_entry<'a>(
         &self,
         c: &Cloud,
         l: &'a Ledger,
         t: &str,
         request: &str,
-    ) -> Result<&'a Exchange> {
+    ) -> Result<(&'a Entry, &'a Exchange)> {
         l.access(t, "messages:reply")?;
         if !c.file_access_enabled() || !c.local_access_enabled() {
             return Err(Error::Agent(a::Error::Denied));
@@ -522,7 +536,17 @@ impl Routes {
         {
             return Err(Error::Denied);
         }
-        l.live_exchange(e).ok_or(Error::Agent(a::Error::Denied))
+        let x = l.live_exchange(e).ok_or(Error::Agent(a::Error::Denied))?;
+        Ok((e, x))
+    }
+    fn exchange<'a>(
+        &self,
+        c: &Cloud,
+        l: &'a Ledger,
+        t: &str,
+        request: &str,
+    ) -> Result<&'a Exchange> {
+        self.exchange_entry(c, l, t, request).map(|(_, x)| x)
     }
 }
 
@@ -536,26 +560,414 @@ pub(super) fn file_call(c: &Cloud, t: &str, p: &Value) -> Result<Value> {
     let args = &p["arguments"];
     let request = args["request_id"]
         .as_str()
-        .filter(|s| valid(s))
+        .filter(|s| valid(s) && s.len() <= 128)
         .ok_or(Error::Invalid)?;
-    c.update(|l| {
-        let x = routes.exchange(c, l, t, request)?;
-        if p["name"] == "read_app_file" {
-            if args.as_object().is_none_or(|o| o.len() != 2) {
-                return Err(Error::Invalid);
+    let tool = p["name"].as_str().ok_or(Error::Invalid)?;
+    if tool != "reply_to_app" {
+        return c.read(|l| {
+            let (e, x) = routes.exchange_entry(c, l, t, request)?;
+            match tool {
+                "read_app_file" => {
+                    let valid_keys = args.as_object().is_some_and(|o| {
+                        o.keys()
+                            .all(|k| matches!(k.as_str(), "request_id" | "index" | "offset"))
+                            && ((o.len() == 2 && !o.contains_key("offset"))
+                                || (o.len() == 3 && o.contains_key("offset")))
+                    });
+                    if !valid_keys {
+                        return Err(Error::Invalid);
+                    }
+                    let index = args["index"]
+                        .as_u64()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or(Error::Invalid)?;
+                    let offset = args
+                        .get("offset")
+                        .map(|v| {
+                            v.as_u64()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or(Error::Invalid)
+                        })
+                        .transpose()?;
+                    let file = x.sent.get(index).ok_or(Error::Invalid)?;
+                    if offset.is_none() && files::fits_inline_read(file) {
+                        return Ok(json!({"content":[file.mcp()],"structuredContent":file.summary(),"isError":false}));
+                    }
+                    let off = offset.unwrap_or(0);
+                    let (data, total, chunk_size, next_offset) = files::read_file_chunk(file, off)?;
+                    let meta = json!({
+                        "name": file.name,
+                        "mimeType": file.mime_type,
+                        "offset": off,
+                        "size": total,
+                        "chunkSize": chunk_size,
+                        "next_offset": next_offset,
+                    });
+                    let mut structured = meta.clone();
+                    structured["data"] = json!(data);
+                    Ok(json!({
+                            "content": [{"type": "text", "text": meta.to_string()}],
+                            "structuredContent": structured,
+                            "isError": false,
+                        }))
+                }
+                "upload_app_file" => {
+                    if e.receipt.status == Status::Complete {
+                        return Err(Error::Conflict);
+                    }
+                    let chunk = files::parse_upload_chunk(args)?;
+                    let name = chunk.name.clone();
+                    let offset = chunk.offset;
+                    let binding = x.binding().to_owned();
+                    let exchange_until = x.until;
+                    let ledger_encoded = l.encoded_file_bytes();
+                    let mut staging = routes.staging.lock().map_err(|_| Error::Storage)?;
+                    let ack = staging.stage_chunk(
+                        files::UploadSpec {
+                            request_id: request,
+                            binding: &binding,
+                            exchange_until,
+                            chunk,
+                        },
+                        ledger_encoded,
+                        now(),
+                    )?;
+                    let structured = json!({
+                        "accepted": true,
+                        "request_id": request,
+                        "name": name,
+                        "offset": offset,
+                        "chunkSize": ack.chunk_size,
+                        "received": ack.received,
+                        "total": ack.total,
+                        "complete": ack.complete,
+                    });
+                    Ok(json!({
+                            "content": [{"type": "text", "text": structured.to_string()}],
+                            "structuredContent": structured,
+                            "isError": false,
+                        }))
+                }
+                _ => Err(Error::Invalid),
             }
-            let index = args["index"]
-                .as_u64()
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or(Error::Invalid)?;
-            let file = x.sent.get(index).ok_or(Error::Invalid)?;
-            return Ok(
-                json!({"content":[file.mcp()],"structuredContent":file.summary(),"isError":false}),
-            );
+        });
+    }
+    let (out, finish) = c.update(|l| {
+        let (e, x) = routes.exchange_entry(c, l, t, request)?;
+        match tool {
+            "reply_to_app" => {
+                let allowed = ["request_id", "text", "files", "return_files", "uploaded_files"];
+                if !args
+                    .as_object()
+                    .is_some_and(|o| o.keys().all(|k| allowed.contains(&k.as_str())))
+                {
+                    return Err(Error::Invalid);
+                }
+                let modes = usize::from(args.get("files").is_some())
+                    + usize::from(args.get("return_files").is_some())
+                    + usize::from(args.get("uploaded_files").is_some());
+                if modes > 1 {
+                    return Err(Error::Invalid);
+                }
+                let until = x.until;
+                let binding = x.binding().to_owned();
+                let status = e.receipt.status;
+                let ledger_encoded = l.encoded_file_bytes();
+                let existing_final = l.inbox.iter().find(|i| {
+                    i.message.kind == Kind::Final
+                        && i.message.request_id.as_deref() == Some(request)
+                });
+                if args.get("uploaded_files").is_some() {
+                    let text = args["text"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty() && s.len() <= 65536)
+                        .ok_or(Error::Invalid)?;
+                    let names = files::parse_uploaded_files(args)?;
+                    if let Some(existing) = existing_final {
+                        if existing.message.text != text || existing.message.metadata != json!({}) {
+                            return Err(Error::Conflict);
+                        }
+                        let names_match = x.reply.len() == names.len()
+                            && x.reply.iter().zip(&names).all(|(f, n)| f.name == *n);
+                        if !names_match {
+                            return Err(Error::Conflict);
+                        }
+                        let mut staging = routes.staging.lock().map_err(|_| Error::Storage)?;
+                        staging.check_completed_uploaded(request, &names, now())?;
+                        return Ok((
+                            json!({"content":[{"type":"text","text":"Accepted"}],"structuredContent":{"accepted":true,"request_id":request},"isError":false}),
+                            None,
+                        ));
+                    }
+                    if status == Status::Complete {
+                        return Err(Error::Conflict);
+                    }
+                    let assembled = {
+                        let mut staging = routes.staging.lock().map_err(|_| Error::Storage)?;
+                        staging.assemble_uploaded(request, &binding, &names, ledger_encoded, now())?
+                    };
+                    let out = l.call(p, assembled)?;
+                    Ok((out, Some((until, files::ReplyMode::Uploaded(names)))))
+                } else {
+                    let is_first = existing_final.is_none();
+                    let reply = files::reply_payload(args, &x.sent)?;
+                    if is_first {
+                        let staged_encoded = {
+                            let mut staging = routes.staging.lock().map_err(|_| Error::Storage)?;
+                            staging.prune(now());
+                            staging.encoded_bytes()
+                        };
+                        l.check_capacity_with(&reply, staged_encoded)?;
+                    }
+                    let out = l.call(p, reply)?;
+                    Ok((out, is_first.then_some((until, files::ReplyMode::Inline))))
+                }
+            }
+            _ => Err(Error::Invalid),
         }
-        let reply = files::reply_payload(args, &x.sent)?;
-        l.call(p, reply)
+    })?;
+    // Clear staged uploads only after the encrypted ledger transaction commits.
+    if let Some((until, mode)) = finish
+        && let Ok(mut staging) = routes.staging.lock()
+    {
+        staging.finish_reply(request, until, mode, now());
+    }
+    Ok(out)
+}
+
+fn agent_result_call(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
+    let args = &params["arguments"];
+    let valid_keys = args.as_object().is_some_and(|o| {
+        o.keys()
+            .all(|k| matches!(k.as_str(), "profile" | "result_id" | "index" | "offset"))
+            && o.contains_key("profile")
+            && o.contains_key("result_id")
+    });
+    if !valid_keys {
+        return Err(Error::Invalid);
+    }
+    let id = args["profile"].as_str().ok_or(Error::Invalid)?;
+    let result_id = args["result_id"]
+        .as_str()
+        .filter(|s| valid(s) && s.len() <= 128)
+        .ok_or(Error::Invalid)?;
+    let index = args
+        .get("index")
+        .map(|v| {
+            v.as_u64()
+                .filter(|&n| n < 4)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(Error::Invalid)
+        })
+        .transpose()?;
+    let offset = match args.get("offset") {
+        None => 0,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(Error::Invalid)?,
+    };
+    let routes =
+        c.0.routes
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .upgrade()
+            .ok_or(Error::ProfileUnavailable)?;
+    let p = routes.profiles.get(id).ok_or(Error::ProfileUnavailable)?;
+    if !p.allows("agent_result") {
+        return Err(Error::Agent(a::Error::Denied));
+    }
+    c.read(|l| {
+        l.access(token, "agents:act")?;
+        p.check(l)?;
+        if !c.0.dot_access.load(Ordering::SeqCst) || !p.allows("agent_result") {
+            return Err(Error::Denied);
+        }
+        let mut staging = routes.staging.lock().map_err(|_| Error::Storage)?;
+        let entry = staging
+            .get_result(result_id, now())
+            .ok_or(Error::Agent(a::Error::Stale))?;
+        if entry.profile != id || entry.renewal_binding != l.renewal_binding() {
+            return Err(Error::Agent(a::Error::Stale));
+        }
+        let workspace_history = p.policy.workspace_history == Some(true)
+            && p.policy.agent.list
+            && p.policy.agent.load
+            && p.policy.agent.history;
+        let allowed_session = workspace_history
+            || p.policy.sessions.iter().any(|s| s == &entry.session)
+            || l.routing
+                .created
+                .get(id)
+                .is_some_and(|set| set.contains(&entry.session));
+        let closed = l.closed.contains(&Session {
+            owner: p.binding.owner.clone(),
+            agent: id.to_owned(),
+            session: entry.session.clone(),
+        });
+        if !allowed_session || closed {
+            return Err(Error::Agent(a::Error::Denied));
+        }
+        if let Some(i) = index {
+            if !entry.sharing_allowed || !c.file_access_enabled() {
+                return Err(Error::Agent(a::Error::Denied));
+            }
+            let file = entry.files.get(i).ok_or(Error::Invalid)?;
+            let (data, total, chunk_size, next_offset) = files::read_file_chunk(file, offset)?;
+            let meta = json!({
+                "result_id": result_id,
+                "index": i,
+                "name": file.name,
+                "mimeType": file.mime_type,
+                "offset": offset,
+                "size": total,
+                "chunkSize": chunk_size,
+                "next_offset": next_offset,
+            });
+            let mut structured = meta.clone();
+            structured["data"] = json!(data);
+            Ok(json!({
+                "content": [{"type": "text", "text": meta.to_string()}],
+                "structuredContent": structured,
+                "isError": false,
+            }))
+        } else {
+            let (slice, total, chunk_size, next_offset) =
+                files::read_text_chunk(&entry.text, offset)?;
+            let meta = json!({
+                "result_id": result_id,
+                "offset": offset,
+                "size": total,
+                "chunkSize": chunk_size,
+                "next_offset": next_offset,
+            });
+            let mut structured = meta.clone();
+            structured["text"] = json!(slice);
+            Ok(json!({
+                "content": [{"type": "text", "text": meta.to_string()}],
+                "structuredContent": structured,
+                "isError": false,
+            }))
+        }
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_agent_send_response(
+    routes: &Routes,
+    profile: &str,
+    session: &str,
+    renewal_binding: Option<String>,
+    mut data: Value,
+    output_files: Vec<Attachment>,
+    sharing_enabled: bool,
+    ledger_encoded: usize,
+    ts: i64,
+) -> Result<Value> {
+    let files = if sharing_enabled {
+        output_files
+    } else {
+        Vec::new()
+    };
+    let mut content = Vec::new();
+    if !files.is_empty() {
+        data["files"] = json!(files.iter().map(Attachment::summary).collect::<Vec<_>>());
+        content.extend(files.iter().map(Attachment::mcp));
+    }
+    content.insert(0, json!({"type": "text", "text": data.to_string()}));
+    let inline = json!({"content": content, "structuredContent": data, "isError": false});
+    if serde_json::to_string(&inline).is_ok_and(|s| s.len() <= files::MAX_INLINE_RESPONSE_BYTES) {
+        return Ok(inline);
+    }
+    // Keep small text inline when safe; buffer oversized text and/or files for
+    // bounded chunked retrieval via agent_result instead of failing after dispatch.
+    let stop = data["stopReason"].clone();
+    let full_chunks = data["chunks"].as_array().cloned().unwrap_or_default();
+    let inline_candidate = json!({"chunks": full_chunks, "stopReason": stop});
+    let text_response = json!({
+        "content": [{"type": "text", "text": inline_candidate.to_string()}],
+        "structuredContent": inline_candidate,
+        "isError": false,
+    });
+    let text_fits_inline = serde_json::to_string(&text_response).is_ok_and(|s| s.len() <= 150_000);
+    let text_to_store = if text_fits_inline {
+        String::new()
+    } else {
+        full_chunks
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<String>()
+    };
+    let has_files = !files.is_empty();
+    let file_summaries =
+        has_files.then(|| json!(files.iter().map(Attachment::summary).collect::<Vec<_>>()));
+    let mut staging = routes.staging.lock().map_err(|_| Error::Storage)?;
+    let (result_id, files_chunked, files_omitted, text_truncated) =
+        if !text_to_store.is_empty() || has_files {
+            let full_store = staging.store_result(
+                files::AgentResultInput {
+                    profile: profile.to_owned(),
+                    session: session.to_owned(),
+                    renewal_binding: renewal_binding.clone(),
+                    sharing_allowed: sharing_enabled && has_files,
+                    text: text_to_store.clone(),
+                    files,
+                },
+                ledger_encoded,
+                ts,
+            );
+            match full_store {
+                Ok(id) => (Some(id), has_files, false, !text_to_store.is_empty()),
+                Err(_) if !text_to_store.is_empty() => {
+                    let text_only = staging.store_result(
+                        files::AgentResultInput {
+                            profile: profile.to_owned(),
+                            session: session.to_owned(),
+                            renewal_binding,
+                            sharing_allowed: false,
+                            text: text_to_store,
+                            files: Vec::new(),
+                        },
+                        ledger_encoded,
+                        ts,
+                    );
+                    match text_only {
+                        Ok(id) => (Some(id), false, has_files, true),
+                        Err(_) => (None, false, has_files, true),
+                    }
+                }
+                Err(_) => (None, false, has_files, !text_to_store.is_empty()),
+            }
+        } else {
+            (None, false, false, false)
+        };
+    let mut summary = json!({
+        "stopReason": stop,
+        "chunks": if text_fits_inline { Value::Array(full_chunks) } else { json!([]) },
+    });
+    if text_truncated {
+        summary["chunksTruncated"] = json!(true);
+    }
+    if let Some(summaries) = file_summaries {
+        summary["files"] = summaries;
+    }
+    if files_chunked {
+        summary["filesChunked"] = json!(true);
+    }
+    if files_omitted {
+        summary["filesOmitted"] = json!(true);
+    }
+    if let Some(id) = result_id {
+        summary["result_id"] = json!(id);
+        summary["read"] = json!(
+            "Call agent_result with profile, result_id, optional index (for files), and offset."
+        );
+    }
+    Ok(json!({
+        "content": [{"type": "text", "text": summary.to_string()}],
+        "structuredContent": summary,
+        "isError": false,
+    }))
 }
 
 pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
@@ -568,7 +980,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             return Err(Error::Invalid);
         }
         let routes = c.0.routes.lock().map_err(|_| Error::Storage)?.upgrade();
-        return c.update(|ledger| {
+        return c.read(|ledger| {
             ledger.access(token,"agents:act")?;
             let enabled=c.0.dot_access.load(Ordering::SeqCst);
             let profiles=routes.iter().flat_map(|r|r.profiles.values());
@@ -600,6 +1012,9 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             }
             Ok(json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data,"isError":false}))
         });
+    }
+    if name == "agent_result" {
+        return agent_result_call(c, token, params);
     }
     let (_, _, fields) = ACTIONS.iter().find(|a| a.0 == name).ok_or(Error::Invalid)?;
     let args = &params["arguments"];
@@ -679,7 +1094,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
         }
         Ok(())
     };
-    let sessions = c.update(|l| {
+    let sessions = c.read(|l| {
         check(l)?;
         if let Some(r) = source {
             files = routes.exchange(c, l, token, r)?.sent.clone();
@@ -728,7 +1143,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             .client
             .try_lock()
             .map_err(|_| Error::Agent(a::Error::Busy))?;
-        c.update(|l| check(l))?;
+        c.read(|l| check(l))?;
         native::action(
             p,
             name,
@@ -743,7 +1158,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             .as_ref()
             .filter(|a| a.session == session && a.request == request)
             .ok_or(Error::Conflict)?;
-        c.update(|l| check(l))?;
+        c.read(|l| check(l))?;
         turn.cancel.store(true, Ordering::Release);
         json!({"cancellationRequested":true})
     } else {
@@ -775,7 +1190,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
                 permissions: p.policy.agent,
                 loadable: sessions.clone(),
             };
-            c.update(|l| check(l))?;
+            c.read(|l| check(l))?;
             *slot = Some(
                 a::Client::spawn_owned(
                     approved,
@@ -790,7 +1205,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             );
         }
         let client = slot.as_mut().ok_or(Error::Invalid)?;
-        c.update(|l| check(l))?;
+        c.read(|l| check(l))?;
         let outcome = (|| -> a::Result<Value> {
             if needs_listing
                 && !client
@@ -800,7 +1215,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             {
                 return Err(a::Error::Denied);
             }
-            let recheck = || c.update(|l| check(l)).map_err(|_| a::Error::Denied);
+            let recheck = || c.read(|l| check(l)).map_err(|_| a::Error::Denied);
             recheck()?;
             Ok(match name {
                 "agent_capabilities" => {
@@ -916,7 +1331,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
                 "agent_send" => {
                     client.ensure_loaded(session)?;
                     // Loading can block. Recheck the grant before claiming or sending the prompt.
-                    c.update(|l| check(l)).map_err(|_| a::Error::Denied)?;
+                    c.read(|l| check(l)).map_err(|_| a::Error::Denied)?;
                     let mut active = p.active.lock().map_err(|_| a::Error::Denied)?;
                     client.prompt_with_files(
                         session,
@@ -955,7 +1370,23 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
         }
         outcome.map_err(Error::Agent)?
     };
-    c.update(|l| check(l))?;
+    if name == "agent_send" {
+        return c.update(|l| {
+            check(l)?;
+            format_agent_send_response(
+                &routes,
+                id,
+                session,
+                l.renewal_binding(),
+                data,
+                output_files,
+                sharing_at_start && c.file_access_enabled(),
+                l.encoded_file_bytes(),
+                now(),
+            )
+        });
+    }
+    c.read(|l| check(l))?;
     let mut data = data;
     let mut content = vec![];
     if !output_files.is_empty() && c.file_access_enabled() {
@@ -969,4 +1400,451 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
     }
     content.insert(0, json!({"type":"text","text":data.to_string()}));
     Ok(json!({"content":content,"structuredContent":data,"isError":false}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct OkTransport;
+    impl Transport for OkTransport {
+        fn post(&self, _: Webhook) -> Result<crate::Response> {
+            Ok(crate::Response {
+                status: 200,
+                body: json!({}),
+            })
+        }
+    }
+
+    fn test_cloud(channel: &str) -> Cloud {
+        let config = Config {
+            endpoint: Endpoint::new(
+                "https://bridge.example",
+                "https://chatgpt.com/connector_platform_oauth_redirect",
+            )
+            .unwrap(),
+            owner: "owner".into(),
+            client_id: "fixture".into(),
+            client_secret: "x".repeat(32),
+            key: [9; 32],
+            approve: Arc::new(|_| false),
+        };
+        let cloud = Cloud::open(Path::new(":memory:"), config, Arc::new(OkTransport)).unwrap();
+        cloud
+            .update(|l| {
+                l.grant(
+                    "access",
+                    "access",
+                    "events:read messages:reply agents:act",
+                    600_000,
+                    String::new(),
+                );
+                l.subs.insert(
+                    "sub_1".into(),
+                    Destination {
+                        generation: "gen1".into(),
+                        info: Subscription {
+                            id: "sub_1".into(),
+                            channel: channel.into(),
+                            expires_ms: now() + 600_000,
+                        },
+                        url: "https://receiver.example/hook".into(),
+                        key: vec![7; 32],
+                        verified: now(),
+                        previous: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        cloud
+    }
+
+    fn attach_host(cloud: &Cloud, workspace: &Path, program: &Path) -> Host {
+        let policy = json!({
+            "owner": "owner",
+            "profiles": [
+                {
+                    "id": "client-one",
+                    "channel": "default",
+                    "workspace": workspace,
+                    "dot": {"send": true, "history": true}
+                },
+                {
+                    "id": "dev",
+                    "channel": "default",
+                    "workspace": workspace,
+                    "program": program,
+                    "sessions": ["s1"],
+                    "agent": {"launch": true, "list": true, "load": true, "history": true, "send": true},
+                    "dot": {"send": true, "history": true}
+                }
+            ]
+        });
+        cloud
+            .desktop_routes(policy.to_string().as_bytes(), Arc::new(|| true))
+            .unwrap()
+    }
+
+    #[test]
+    fn chunked_read_upload_reply_and_gates_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let cloud = test_cloud("default");
+        let _host = attach_host(&cloud, dir.path(), &exe);
+        cloud.set_local_access(true);
+        cloud.set_file_access(true);
+
+        let session = Session {
+            owner: "owner".into(),
+            agent: "client-one".into(),
+            session: "mcp".into(),
+        };
+        let payload: Vec<u8> = (0..(files::CHUNK_RAW_BYTES * 2 + 123))
+            .map(|i| (i * 29 % 253) as u8)
+            .collect();
+        let orig = Attachment {
+            name: "orig.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            data: STANDARD.encode(&payload),
+        };
+        let req1 = cloud
+            .dispatch_checked(
+                &session,
+                "k1",
+                "default",
+                "inspect",
+                Some(std::slice::from_ref(&orig)),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .request_id;
+
+        // Omitting offset preserves small inline attachment behavior.
+        let inline = file_call(
+            &cloud,
+            "access",
+            &json!({"name":"read_app_file","arguments":{"request_id":req1,"index":0}}),
+        )
+        .unwrap();
+        assert_eq!(inline["content"][0]["resource"]["blob"], orig.data);
+        assert!(inline["structuredContent"].get("next_offset").is_none());
+
+        // Passing explicit offset chunks at most 73728 raw bytes per call.
+        let mut downloaded = Vec::new();
+        let mut offset = 0usize;
+        let mut chunks = 0usize;
+        loop {
+            let res = file_call(
+                &cloud,
+                "access",
+                &json!({"name":"read_app_file","arguments":{"request_id":req1,"index":0,"offset":offset}}),
+            )
+            .unwrap();
+            let raw = STANDARD
+                .decode(res["structuredContent"]["data"].as_str().unwrap())
+                .unwrap();
+            assert!(raw.len() <= files::CHUNK_RAW_BYTES);
+            downloaded.extend_from_slice(&raw);
+            chunks += 1;
+            match res["structuredContent"]["next_offset"].as_u64() {
+                Some(n) => offset = n as usize,
+                None => break,
+            }
+        }
+        assert_eq!(chunks, 3);
+        assert_eq!(downloaded, payload);
+
+        // Upload chunks out-of-order with duplicate retry and conflict detection.
+        let reply_bytes: Vec<u8> = (0..(files::CHUNK_RAW_BYTES * 2 + 55))
+            .map(|i| (i * 41 % 251) as u8)
+            .collect();
+        let total = reply_bytes.len();
+        let upload = |req: &str, off: usize, slice: &[u8], mime: &str| {
+            file_call(
+                &cloud,
+                "access",
+                &json!({
+                    "name": "upload_app_file",
+                    "arguments": {
+                        "request_id": req,
+                        "name": "reply.bin",
+                        "mimeType": mime,
+                        "offset": off,
+                        "total": total,
+                        "data": STANDARD.encode(slice),
+                    }
+                }),
+            )
+        };
+        let c0 = &reply_bytes[..files::CHUNK_RAW_BYTES];
+        let c1 = &reply_bytes[files::CHUNK_RAW_BYTES..files::CHUNK_RAW_BYTES * 2];
+        let c2 = &reply_bytes[files::CHUNK_RAW_BYTES * 2..];
+        let ack = upload(
+            &req1,
+            files::CHUNK_RAW_BYTES * 2,
+            c2,
+            "application/octet-stream",
+        )
+        .unwrap();
+        assert_eq!(ack["structuredContent"]["complete"], false);
+        assert!(upload(&req1, 0, c0, "application/octet-stream").is_ok());
+        assert!(upload(&req1, 0, c0, "application/octet-stream").is_ok());
+        let mut flipped = c0.to_vec();
+        flipped[0] ^= 1;
+        assert_eq!(
+            upload(&req1, 0, &flipped, "application/octet-stream"),
+            Err(Error::Conflict)
+        );
+        assert_eq!(upload(&req1, 0, c0, "text/plain"), Err(Error::Conflict));
+
+        // Partial upload cannot finalize reply_to_app.
+        let final_call = |req: &str, text: &str, names: Value| {
+            file_call(
+                &cloud,
+                "access",
+                &json!({"name":"reply_to_app","arguments":{"request_id":req,"text":text,"uploaded_files":names}}),
+            )
+        };
+        assert_eq!(
+            final_call(&req1, "done", json!(["reply.bin"])),
+            Err(Error::Invalid)
+        );
+
+        let done = upload(
+            &req1,
+            files::CHUNK_RAW_BYTES,
+            c1,
+            "application/octet-stream",
+        )
+        .unwrap();
+        assert_eq!(done["structuredContent"]["complete"], true);
+
+        // File-sharing gate blocks read, upload, and uploaded_files reply.
+        cloud.set_file_access(false);
+        assert_eq!(
+            file_call(
+                &cloud,
+                "access",
+                &json!({"name":"read_app_file","arguments":{"request_id":req1,"index":0}}),
+            ),
+            Err(Error::Agent(a::Error::Denied))
+        );
+        assert_eq!(
+            upload(&req1, 0, c0, "application/octet-stream"),
+            Err(Error::Agent(a::Error::Denied))
+        );
+        assert_eq!(
+            final_call(&req1, "done", json!(["reply.bin"])),
+            Err(Error::Agent(a::Error::Denied))
+        );
+        cloud.set_file_access(true);
+
+        // Mutual exclusivity enforced in file_call too.
+        assert_eq!(
+            file_call(
+                &cloud,
+                "access",
+                &json!({"name":"reply_to_app","arguments":{"request_id":req1,"text":"done","return_files":[0],"uploaded_files":["reply.bin"]}}),
+            ),
+            Err(Error::Invalid)
+        );
+
+        // Finalize with uploaded_files; retries dedup and conflicts reject.
+        assert!(final_call(&req1, "done", json!(["reply.bin"])).is_ok());
+        assert!(final_call(&req1, "done", json!(["reply.bin"])).is_ok());
+        assert_eq!(
+            final_call(&req1, "changed", json!(["reply.bin"])),
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            final_call(&req1, "done", json!(["other.bin"])),
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            upload(&req1, 0, c0, "application/octet-stream"),
+            Err(Error::Conflict)
+        );
+        let stored_reply = cloud
+            .update(|l| {
+                let e = l
+                    .entries
+                    .iter()
+                    .find(|e| e.receipt.request_id == req1)
+                    .unwrap();
+                Ok(e.exchange.as_ref().unwrap().reply.clone())
+            })
+            .unwrap();
+        assert_eq!(stored_reply.len(), 1);
+        assert_eq!(stored_reply[0].name, "reply.bin");
+        assert_eq!(STANDARD.decode(&stored_reply[0].data).unwrap(), reply_bytes);
+
+        // Second request preserves unchanged-original return_files and blocks cross-request staging.
+        let req2 = cloud
+            .dispatch_checked(
+                &session,
+                "k2",
+                "default",
+                "second",
+                Some(std::slice::from_ref(&orig)),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .request_id;
+        assert!(upload(&req1, 0, c0, "application/octet-stream").is_err());
+        assert_eq!(
+            final_call(&req2, "steal", json!(["reply.bin"])),
+            Err(Error::Invalid)
+        );
+        assert!(
+            file_call(
+                &cloud,
+                "access",
+                &json!({"name":"reply_to_app","arguments":{"request_id":req2,"text":"echo","return_files":[0]}}),
+            )
+            .is_ok()
+        );
+
+        // Request admitted with file sharing off cannot accept uploads after later opt-in.
+        cloud.set_file_access(false);
+        let req3 = cloud
+            .dispatch_checked(&session, "k3", "default", "text-only", None, |_| Ok(()))
+            .unwrap()
+            .request_id;
+        cloud.set_file_access(true);
+        assert_eq!(
+            upload(&req3, 0, c0, "application/octet-stream"),
+            Err(Error::Agent(a::Error::Denied))
+        );
+    }
+
+    #[test]
+    fn oversized_agent_send_result_chunks_text_and_files_with_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let cloud = test_cloud("default");
+        let _host = attach_host(&cloud, dir.path(), &exe);
+        cloud.set_file_access(true);
+        cloud.set_dot_access(true);
+        let routes = cloud.0.routes.lock().unwrap().upgrade().unwrap();
+        let binding = cloud.renewal_binding().unwrap();
+
+        // Small result stays inline with no result_id.
+        let small = format_agent_send_response(
+            &routes,
+            "dev",
+            "s1",
+            binding.clone(),
+            json!({"chunks": ["ok"], "stopReason": "end_turn"}),
+            vec![],
+            true,
+            0,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(small["structuredContent"]["chunks"], json!(["ok"]));
+        assert!(small["structuredContent"].get("result_id").is_none());
+
+        // Oversized text + file stays under relay limit and retrieves cleanly in chunks.
+        let big_text = "é🦀x".repeat(45_000);
+        let file_bytes: Vec<u8> = (0..(files::CHUNK_RAW_BYTES + 77))
+            .map(|i| (i * 17 % 251) as u8)
+            .collect();
+        let out_file = Attachment {
+            name: "result.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            data: STANDARD.encode(&file_bytes),
+        };
+        let summary = format_agent_send_response(
+            &routes,
+            "dev",
+            "s1",
+            binding,
+            json!({"chunks": [big_text], "stopReason": "end_turn"}),
+            vec![out_file],
+            true,
+            0,
+            now(),
+        )
+        .unwrap();
+        assert!(summary.to_string().len() < 10_000);
+        assert_eq!(summary["structuredContent"]["chunksTruncated"], true);
+        assert_eq!(summary["structuredContent"]["filesChunked"], true);
+        let rid = summary["structuredContent"]["result_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Reassemble text chunks.
+        let mut got_text = String::new();
+        let mut offset = 0usize;
+        loop {
+            let res = agent_result_call(
+                &cloud,
+                "access",
+                &json!({"name":"agent_result","arguments":{"profile":"dev","result_id":rid,"offset":offset}}),
+            )
+            .unwrap();
+            got_text.push_str(res["structuredContent"]["text"].as_str().unwrap());
+            match res["structuredContent"]["next_offset"].as_u64() {
+                Some(n) => offset = n as usize,
+                None => break,
+            }
+        }
+        assert_eq!(got_text, big_text);
+
+        // Reassemble file chunks.
+        let mut got_file = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let res = agent_result_call(
+                &cloud,
+                "access",
+                &json!({"name":"agent_result","arguments":{"profile":"dev","result_id":rid,"index":0,"offset":offset}}),
+            )
+            .unwrap();
+            got_file.extend_from_slice(
+                &STANDARD
+                    .decode(res["structuredContent"]["data"].as_str().unwrap())
+                    .unwrap(),
+            );
+            match res["structuredContent"]["next_offset"].as_u64() {
+                Some(n) => offset = n as usize,
+                None => break,
+            }
+        }
+        assert_eq!(got_file, file_bytes);
+
+        // Sharing off blocks file chunks immediately; dot_access off blocks all chunks.
+        cloud.set_file_access(false);
+        assert_eq!(
+            agent_result_call(
+                &cloud,
+                "access",
+                &json!({"name":"agent_result","arguments":{"profile":"dev","result_id":rid,"index":0}}),
+            ),
+            Err(Error::Agent(a::Error::Denied))
+        );
+        cloud.set_file_access(true);
+        cloud.set_dot_access(false);
+        assert_eq!(
+            agent_result_call(
+                &cloud,
+                "access",
+                &json!({"name":"agent_result","arguments":{"profile":"dev","result_id":rid}}),
+            ),
+            Err(Error::Denied)
+        );
+        cloud.set_dot_access(true);
+
+        // Unknown result_id fails stale.
+        assert_eq!(
+            agent_result_call(
+                &cloud,
+                "access",
+                &json!({"name":"agent_result","arguments":{"profile":"dev","result_id":"res_missing"}}),
+            ),
+            Err(Error::Agent(a::Error::Stale))
+        );
+    }
 }
