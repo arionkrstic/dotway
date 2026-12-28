@@ -102,6 +102,56 @@ impl From<std::io::Error> for UpdateError {
     }
 }
 
+#[cfg(windows)]
+fn silent_args(
+    root: &std::path::Path,
+    exe: &std::path::Path,
+    pid: u32,
+) -> Result<Vec<std::ffi::OsString>, UpdateError> {
+    if root.join("Dot Way.exe") != exe {
+        return Err(UpdateError::NotInstalled);
+    }
+    let mut dir = std::ffi::OsString::from("/DIR=");
+    dir.push(root);
+    Ok(vec![
+        "/VERYSILENT".into(),
+        "/SUPPRESSMSGBOXES".into(),
+        "/NOCLOSEAPPLICATIONS".into(),
+        "/NORESTARTAPPLICATIONS".into(),
+        "/NORESTART".into(),
+        format!("/DOTWAYPID={pid}").into(),
+        dir,
+    ])
+}
+
+#[cfg(windows)]
+fn installed_args() -> Result<Vec<std::ffi::OsString>, UpdateError> {
+    let local = std::env::var_os("LOCALAPPDATA").ok_or(UpdateError::NotInstalled)?;
+    let root = std::path::PathBuf::from(local).join(r"Programs\Dot Way");
+    silent_args(&root, &std::env::current_exe()?, std::process::id())
+}
+
+#[cfg(windows)]
+fn await_ready(
+    child: &mut std::process::Child,
+    dir: &std::path::Path,
+    timeout: Duration,
+) -> Result<(), UpdateError> {
+    let start = std::time::Instant::now();
+    loop {
+        if child.try_wait()?.is_some() || start.elapsed() >= timeout {
+            return Err(UpdateError::Backend("Setup did not become ready".into()));
+        }
+        if dir.join("ready").is_file() {
+            // Setup now holds a handle to this exact process. It won't change
+            // any files until we acknowledge and the normal quit completes.
+            std::fs::File::create_new(dir.join("approved"))?;
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn launch(name: &str, data: &[u8]) -> Result<(), UpdateError> {
     super::validate_single_filename(name)?;
     let dir = tempfile::Builder::new()
@@ -113,9 +163,26 @@ fn launch(name: &str, data: &[u8]) -> Result<(), UpdateError> {
     file.sync_all()?;
     drop(file);
     #[cfg(windows)]
-    std::process::Command::new(&path)
-        .current_dir(dir.path())
-        .spawn()?;
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Deny modification or deletion while checking and starting the image.
+        let mut locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)?;
+        let mut digest = Sha256::new();
+        if locked.metadata()?.len() != data.len() as u64
+            || std::io::copy(&mut locked, &mut digest)? != data.len() as u64
+            || digest.finalize() != Sha256::digest(data)
+        {
+            return Err(UpdateError::IntegrityMismatch("staged installer"));
+        }
+        let mut setup = std::process::Command::new(&path)
+            .args(installed_args()?)
+            .current_dir(dir.path())
+            .spawn()?;
+        await_ready(&mut setup, dir.path(), Duration::from_secs(45))?;
+    }
     #[cfg(not(windows))]
     open::that(&path).map_err(|_| UpdateError::Backend("installer".into()))?;
     // The OS opens the installer asynchronously; it must outlive this process.
@@ -127,6 +194,15 @@ const REPO: &str = "arionkrstic/dotway";
 const KEY: &str = "a3ffbdcac759b7c633e241475243036536a00bba2c56d46615cf5389ea804cfe";
 use super::native::{Release, select};
 pub(crate) fn check() -> Result<Option<Release>, UpdateError> {
+    check_current(request)
+}
+
+fn check_current(
+    fetch: impl FnMut(&str, u64) -> Result<(StatusCode, Vec<u8>), UpdateError>,
+) -> Result<Option<Release>, UpdateError> {
+    // Don't offer an automatic restart to a standalone Windows copy.
+    #[cfg(windows)]
+    installed_args()?;
     check_with(
         env!("CARGO_PKG_VERSION"),
         if cfg!(target_os = "linux")
@@ -137,7 +213,7 @@ pub(crate) fn check() -> Result<Option<Release>, UpdateError> {
             std::env::consts::OS
         },
         std::env::consts::ARCH,
-        request,
+        fetch,
     )
 }
 
@@ -169,6 +245,8 @@ fn check_with(
 }
 
 pub(crate) fn install(release: &Release) -> Result<(), UpdateError> {
+    #[cfg(windows)]
+    installed_args()?;
     let signature = get(&release.signature_url, super::MAX_SIGNATURE_FILE_BYTES)?;
     let bytes = get(&release.url, release.size)?;
     verify_bytes(
@@ -190,6 +268,34 @@ mod tests {
     fn public_release_metadata_only() {
         let offer = check().expect("public release check");
         eprintln!("New stable installer available: {}", offer.is_some());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn standalone_test_binary_cannot_offer_an_in_place_update() {
+        assert_eq!(
+            check_current(|_, _| panic!("standalone copy reached the feed")),
+            Err(UpdateError::NotInstalled)
+        );
+    }
+    #[cfg(windows)]
+    #[test]
+    fn restart_is_only_for_installed_app_and_never_closes_other_apps() {
+        let root = std::path::Path::new(r"C:\Local Data\Programs\Dot Way");
+        let args = silent_args(root, &root.join("Dot Way.exe"), 123).unwrap();
+        assert_eq!(
+            args,
+            [
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NOCLOSEAPPLICATIONS",
+                "/NORESTARTAPPLICATIONS",
+                "/NORESTART",
+                "/DOTWAYPID=123",
+                r"/DIR=C:\Local Data\Programs\Dot Way"
+            ]
+        );
+        assert!(silent_args(root, &root.join("debug.exe"), 123).is_err());
+        assert!(silent_args(root, std::path::Path::new(r"C:\Other\Dot Way.exe"), 123).is_err());
     }
     fn fixture(replies: Vec<(StatusCode, &[u8])>) -> Result<Option<Release>, UpdateError> {
         let mut replies = replies.into_iter();

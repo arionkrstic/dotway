@@ -239,7 +239,54 @@ use crate::update::{
     UpdateAvailability, UpdateError, UpdateOffer, Updater, UserApproval, installer, native::Release,
 };
 
+const UPDATE_AND_RESTART_LABEL: &str = "Update and restart";
 const INSTALL_UPDATE_LABEL: &str = "Open installer";
+const OPEN_ARCHIVE_LABEL: &str = "Open archive";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeOutcome {
+    Quit,
+    Status(&'static str),
+}
+
+fn native_restarts(windows: bool, name: &str) -> bool {
+    windows && name.ends_with(".exe")
+}
+
+fn native_update_label(windows: bool, name: &str) -> &'static str {
+    if name.ends_with(".tar.gz") {
+        OPEN_ARCHIVE_LABEL
+    } else if native_restarts(windows, name) {
+        UPDATE_AND_RESTART_LABEL
+    } else {
+        INSTALL_UPDATE_LABEL
+    }
+}
+
+fn installing_copy(restarts: bool, archive: bool) -> &'static str {
+    if restarts {
+        "Downloading and verifying. Dot Way will restart when it’s ready."
+    } else if archive {
+        "Downloading and verifying the archive…"
+    } else {
+        "Downloading and verifying the update…"
+    }
+}
+
+fn native_install_outcome(
+    windows: bool,
+    name: &str,
+    result: Result<(), UpdateError>,
+) -> NativeOutcome {
+    match result {
+        Ok(()) if native_restarts(windows, name) => NativeOutcome::Quit,
+        Ok(()) if name.ends_with(".tar.gz") => {
+            NativeOutcome::Status("Extract the archive into a new folder.")
+        }
+        Ok(()) => NativeOutcome::Status("Finish the update in the installer."),
+        Err(e) => NativeOutcome::Status(e.user_message()),
+    }
+}
 
 fn display_version(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -269,6 +316,8 @@ pub(crate) enum Updates {
     Offer(Box<UpdateOffer>),
     Native(Box<Release>),
     Installing,
+    OpeningInstaller,
+    OpeningArchive,
     Status(&'static str),
 }
 impl Desktop {
@@ -320,18 +369,23 @@ impl Desktop {
         }
         if let Updates::Native(offer) = &self.updates {
             let release = offer.clone();
-            self.updates = Updates::Installing;
+            let restarts = native_restarts(cfg!(windows), &release.name);
+            let archive = release.name.ends_with(".tar.gz");
+            self.updates = if restarts {
+                Updates::Installing
+            } else if archive {
+                Updates::OpeningArchive
+            } else {
+                Updates::OpeningInstaller
+            };
             std::thread::spawn(move || {
                 let result = installer::install(&release);
-                handle.update(move |s, _| {
-                    s.updates = Updates::Status(match result {
-                        Ok(()) if release.name.ends_with(".tar.gz") => {
-                            "Extract the archive into a new folder."
-                        }
-                        Ok(()) => "Finish the update in the installer.",
-                        Err(e) => e.user_message(),
-                    })
-                });
+                match native_install_outcome(cfg!(windows), &release.name, result) {
+                    NativeOutcome::Quit => handle.quit(),
+                    NativeOutcome::Status(msg) => {
+                        handle.update(move |s, _| s.updates = Updates::Status(msg));
+                    }
+                }
             });
             return;
         }
@@ -861,17 +915,17 @@ impl crate::view::Style {
             Updates::Idle => check,
             Updates::Status(msg) => col().gap(12.).child(self.info(msg)).child(check),
             Updates::Checking => progress("Checking for updates…"),
-            Updates::Installing => progress("Downloading and verifying the update…"),
+            Updates::Installing => progress(installing_copy(true, false)),
+            Updates::OpeningInstaller => progress(installing_copy(false, false)),
+            Updates::OpeningArchive => progress(installing_copy(false, true)),
             Updates::Offer(_) | Updates::Native(_) => {
                 let (message, label) = match &s.updates {
-                    Updates::Offer(o) => (update_available_copy(&o.version), "Update and restart"),
+                    Updates::Offer(o) => {
+                        (update_available_copy(&o.version), UPDATE_AND_RESTART_LABEL)
+                    }
                     Updates::Native(o) => (
                         format!("Dot Way {} is available.", display_version(&o.version)),
-                        if o.name.ends_with(".tar.gz") {
-                            "Open archive"
-                        } else {
-                            INSTALL_UPDATE_LABEL
-                        },
+                        native_update_label(cfg!(windows), &o.name),
                     ),
                     _ => unreachable!(),
                 };
@@ -884,12 +938,14 @@ impl crate::view::Style {
                             })
                             .fill(t.card)
                             .h(48.)
+                            .px(4.)
                             .flex_basis(0.)
                             .grow(1.),
                         )
                         .child(
                             self.button("install", label, true, true, Desktop::install_update)
                                 .h(48.)
+                                .px(4.)
                                 .flex_basis(0.)
                                 .grow(1.),
                         ),
@@ -1139,5 +1195,161 @@ mod tests {
         s.updates = Updates::Status("Dot Way is up to date.");
         let status = style.settings(&s);
         assert!(find(&status, "check-updates").is_some());
+    }
+    #[test]
+    fn native_update_labels_match_platform_handoff_contract() {
+        assert_eq!(UPDATE_AND_RESTART_LABEL, "Update and restart");
+        assert_eq!(INSTALL_UPDATE_LABEL, "Open installer");
+        assert_eq!(OPEN_ARCHIVE_LABEL, "Open archive");
+
+        assert!(native_restarts(true, "DotWay-Windows-AMD64-Setup.exe"));
+        assert_eq!(
+            native_update_label(true, "DotWay-Windows-AMD64-Setup.exe"),
+            UPDATE_AND_RESTART_LABEL
+        );
+        assert!(!native_restarts(false, "DotWay-Windows-AMD64-Setup.exe"));
+        assert_eq!(
+            native_update_label(false, "DotWay-Windows-AMD64-Setup.exe"),
+            INSTALL_UPDATE_LABEL
+        );
+
+        for name in [
+            "DotWay-Darwin-arm64.dmg",
+            "DotWay-Darwin-x86_64.dmg",
+            "DotWay-Linux-x86_64.deb",
+            "DotWay-Linux-aarch64.deb",
+        ] {
+            for windows in [false, true] {
+                assert!(!native_restarts(windows, name), "windows={windows} {name}");
+                assert_eq!(
+                    native_update_label(windows, name),
+                    INSTALL_UPDATE_LABEL,
+                    "windows={windows} {name}"
+                );
+            }
+        }
+
+        for name in ["DotWay-Linux-x86_64.tar.gz", "DotWay-Linux-aarch64.tar.gz"] {
+            for windows in [false, true] {
+                assert!(!native_restarts(windows, name), "windows={windows} {name}");
+                assert_eq!(
+                    native_update_label(windows, name),
+                    OPEN_ARCHIVE_LABEL,
+                    "windows={windows} {name}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn installing_progress_copy_is_honest_per_mode() {
+        let restart_copy = installing_copy(true, false);
+        assert_eq!(
+            restart_copy,
+            "Downloading and verifying. Dot Way will restart when it’s ready."
+        );
+        assert!(!restart_copy.contains("Finish the update in the installer"));
+
+        let installer_copy = installing_copy(false, false);
+        assert_eq!(installer_copy, "Downloading and verifying the update…");
+        assert!(!installer_copy.contains("restart"));
+
+        let archive_copy = installing_copy(false, true);
+        assert_eq!(archive_copy, "Downloading and verifying the archive…");
+        assert!(!archive_copy.contains("restart"));
+    }
+    #[test]
+    fn native_install_outcome_quits_only_on_windows_exe_success() {
+        assert_eq!(
+            native_install_outcome(true, "DotWay-Windows-AMD64-Setup.exe", Ok(())),
+            NativeOutcome::Quit
+        );
+        for name in [
+            "DotWay-Windows-AMD64-Setup.exe",
+            "DotWay-Darwin-arm64.dmg",
+            "DotWay-Linux-x86_64.deb",
+        ] {
+            assert_eq!(
+                native_install_outcome(false, name, Ok(())),
+                NativeOutcome::Status("Finish the update in the installer."),
+                "non-windows {name}"
+            );
+        }
+        for windows in [false, true] {
+            assert_eq!(
+                native_install_outcome(windows, "DotWay-Linux-x86_64.tar.gz", Ok(())),
+                NativeOutcome::Status("Extract the archive into a new folder."),
+                "windows={windows} archive"
+            );
+        }
+        for error in [
+            UpdateError::UnsignedOrInvalidSignature,
+            UpdateError::IntegrityMismatch("installer length"),
+            UpdateError::Network("offline".into()),
+            UpdateError::Io("denied".into()),
+            UpdateError::Backend("helper".into()),
+            UpdateError::FeedUnavailable,
+            UpdateError::RateLimited,
+        ] {
+            for (windows, name) in [
+                (true, "DotWay-Windows-AMD64-Setup.exe"),
+                (false, "DotWay-Darwin-arm64.dmg"),
+                (false, "DotWay-Linux-x86_64.deb"),
+                (false, "DotWay-Linux-x86_64.tar.gz"),
+            ] {
+                assert_eq!(
+                    native_install_outcome(windows, name, Err(error.clone())),
+                    NativeOutcome::Status(error.user_message()),
+                    "windows={windows} {name} {error:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn updates_native_and_opening_states_render_expected_controls() {
+        fn find<'a>(node: &'a El, key: &str) -> Option<&'a El> {
+            if node.key_ref() == Some(key) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| find(child, key))
+        }
+        let release = Release {
+            version: "1.2.0".into(),
+            name: "DotWay-Windows-AMD64-Setup.exe".into(),
+            url: "https://github.com/dotway-test/dotway/releases/download/v1.2/DotWay-Windows-AMD64-Setup.exe".into(),
+            size: 1024,
+            signature_url: "https://github.com/dotway-test/dotway/releases/download/v1.2/DotWay-Windows-AMD64-Setup.exe.sig".into(),
+        };
+        for dark in [false, true] {
+            let style = crate::view::Style {
+                t: rune::tok::theme(dark),
+                spring: rune::Spring::NONE,
+            };
+            let mut s = Desktop::default();
+            s.settings = true;
+            s.updates = Updates::Native(Box::new(release.clone()));
+            let offer = style.settings(&s);
+            assert!(find(&offer, "check-updates").is_none());
+            assert!(find(&offer, "later").unwrap().cold.focus.enabled);
+            assert!(find(&offer, "install").unwrap().cold.focus.enabled);
+            for key in ["app-version", "credit", "author", "author-underline"] {
+                assert!(find(&offer, key).is_some(), "dark={dark} missing {key}");
+            }
+            for state in [
+                Updates::Installing,
+                Updates::OpeningInstaller,
+                Updates::OpeningArchive,
+            ] {
+                s.updates = state;
+                let tree = style.settings(&s);
+                assert!(find(&tree, "check-updates").is_none());
+                assert!(find(&tree, "install").is_none());
+                for key in ["app-version", "credit", "author", "author-underline"] {
+                    assert!(find(&tree, key).is_some(), "dark={dark} missing {key}");
+                }
+            }
+            s.updates = Updates::Status("Couldn’t complete the update. Try again later.");
+            let status = style.settings(&s);
+            assert!(find(&status, "check-updates").is_some());
+        }
     }
 }

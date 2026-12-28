@@ -135,6 +135,20 @@ fn render_onboarding() {
             r#"[{"t": 0.2, "type": "tap", "key": "details"}, {"t": 0.6, "type": "tap", "key": "reset"}]"#,
         ),
         (
+            "update-offer",
+            if cfg!(windows) {
+                "Update and restart"
+            } else {
+                "Open installer"
+            },
+            r#"[{"t":0.1,"type":"wheel","x":150,"y":350,"dy":-550},{"t":0.2,"focus_key":"install"}]"#,
+        ),
+        (
+            "update-progress",
+            "Dot Way will restart",
+            r#"[{"t":0.1,"type":"wheel","x":150,"y":350,"dy":-550}]"#,
+        ),
+        (
             "update-check",
             "Updates aren’t available in this build.",
             r#"[{"t":0.1,"type":"wheel","x":150,"y":350,"dy":-550},{"t": 0.2, "focus_key": "check-updates"}, {"t": 0.5, "type": "key", "name": "Enter"},{"t":0.85,"type":"wheel","x":150,"y":350,"dy":-200}]"#,
@@ -225,6 +239,8 @@ fn render_onboarding() {
                     | "settings-back"
                     | "reset-review"
                     | "update-check"
+                    | "update-offer"
+                    | "update-progress"
             ) {
                 cmd.args([
                     "--scene",
@@ -322,6 +338,7 @@ fn render_onboarding() {
                     "author",
                     "author-underline",
                 ],
+                "update-offer" => &["later", "install"],
                 "update-check" => &[
                     "app-version",
                     "check-updates",

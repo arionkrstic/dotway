@@ -182,7 +182,7 @@ cargo build --workspace --release
 cargo test --workspace
 ```
 
-The workspace builds the desktop app and `dotway-stdio` together. The desktop enables the relay feature by default. Use **Settings → Check for updates** to look for a newer stable installer. Prereleases are not offered. If Windows still starts an older copy, turn on **Start Dot Way at login** in the installed copy. After you choose **Open installer**, Dot Way verifies its signature and opens it. Complete setup on Windows, replace the app in Applications on macOS, or install the Debian package on Linux. Quit Dot Way from the tray if prompted. On portable Linux, choose **Open archive** and extract the contents into a new folder.
+The workspace builds the desktop app and `dotway-stdio` together. The desktop enables the relay feature by default. Use **Settings → Check for updates** to look for a newer stable installer. Prereleases are not offered. If Windows still starts an older copy, turn on **Start Dot Way at login** in the installed copy. On Windows, choose **Update and restart**. Dot Way verifies the signed download, closes, updates in the background and reopens. If you’re upgrading from v0.2.1 or earlier, finish the setup wizard once to get this feature. On macOS or Debian, choose **Open installer**, then replace the app in Applications or install the Debian package. Quit Dot Way from the tray if prompted. On portable Linux, choose **Open archive** and extract the contents into a new folder.
 
 ### Publishing native updates
 

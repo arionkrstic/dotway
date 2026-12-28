@@ -530,6 +530,26 @@ pub fn app(bridge: Option<Box<dyn Bridge>>) -> App<Desktop> {
                 }
             }),
             ("settings", settings_scene),
+            ("update-offer", |s| {
+                if rune::is_headless() {
+                    settings_scene(s);
+                    s.updates = crate::settings::Updates::Native(Box::new(
+                        crate::update::native::Release {
+                            version: "1.2.3".into(),
+                            name: "DotWay-Windows-AMD64-Setup.exe".into(),
+                            size: 1,
+                            url: String::new(),
+                            signature_url: String::new(),
+                        },
+                    ));
+                }
+            }),
+            ("update-progress", |s| {
+                if rune::is_headless() {
+                    settings_scene(s);
+                    s.updates = crate::settings::Updates::Installing;
+                }
+            }),
             ("agent-done", |s| setup_scene(s, true)),
             ("agent-waiting", |s| setup_scene(s, false)),
             ("agent-access", |s| {
