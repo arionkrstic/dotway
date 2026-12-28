@@ -254,6 +254,7 @@ struct Fake {
     lease_prompts: bool,
     lease_files: bool,
     no_reader: bool,
+    no_prompts: bool,
     ambiguous: bool,
     binding_changed: bool,
     active: bool,
@@ -304,7 +305,7 @@ impl Backend for Fake {
         Ok(!self.no_reader)
     }
     fn prompts_available(&self) -> Result<bool, Fault> {
-        Ok(true)
+        Ok(!self.no_prompts)
     }
     fn enable(&mut self, _: Route, _: Option<String>) -> Result<Registration, Fault> {
         Ok(Registration {
@@ -429,16 +430,91 @@ fn sharing_is_opt_in_and_bound_to_the_active_agent_scope() {
     assert!(!h.files && !h.io.lease_files);
 }
 
-#[test]
-fn missing_history_reader_does_not_block_approved_prompts() {
+fn approved_wake() -> Host<Fake> {
     let mut h = approved();
     h.step(Action::HermesChats(true));
     h.step(Action::HermesPosts(true));
     h.step(Action::HermesPrompts(true));
+    h.step(Action::HermesWake(true));
+    assert!(h.wake && h.io.lease_wake);
+    h
+}
+
+#[test]
+fn reader_gap_on_restart_preserves_prompts_and_recovers_approved_wake() {
+    let mut h = approved_wake();
     h.step(Action::Quit);
     h.io.no_reader = true;
     h.step(enable_saved());
     assert!(h.dot && h.io.lease_prompts && !h.io.lease_chats && !h.io.lease_posts);
+    assert!(!h.wake && !h.io.lease_wake);
+    h.step(Action::Permission(false));
+    assert!(!h.allowed && h.io.lease_prompts && !h.io.lease_wake);
+    assert!(h.io.preferences.as_ref().unwrap().choices.wake);
+    h.io.no_reader = false;
+    h.step(Action::CheckSubscription);
+    assert!(!h.allowed && h.io.lease_chats && h.io.lease_posts && h.io.lease_prompts);
+    assert!(h.wake && h.io.lease_wake);
+}
+
+#[test]
+fn prompt_gap_across_renewal_recovers_wake_only_for_the_same_scope() {
+    for changed in [false, true] {
+        let mut h = approved_wake();
+        h.io.no_prompts = true;
+        h.step(Action::CheckSubscription);
+        assert!(h.io.lease_posts && !h.io.lease_prompts && !h.io.lease_wake);
+        h.io.sub = false;
+        h.step(Action::CheckSubscription);
+        assert!(!h.io.allowed && !h.io.lease_wake);
+        h.io.binding_changed = changed;
+        h.io.sub = true;
+        h.step(Action::CheckSubscription);
+        assert!(!h.wake && !h.io.lease_wake);
+        h.io.no_prompts = false;
+        h.io.binding_changed = false;
+        h.step(Action::CheckSubscription);
+        assert_eq!(h.io.lease_prompts, !changed);
+        assert_eq!(h.wake, !changed);
+        assert_eq!(h.io.lease_wake, !changed);
+    }
+}
+
+#[test]
+fn revoking_wake_or_a_prerequisite_during_a_gap_survives_recovery() {
+    for revoke in [
+        Action::HermesWake(false),
+        Action::HermesPrompts(false),
+        Action::HermesPosts(false),
+        Action::HermesChats(false),
+        Action::Dot(false),
+    ] {
+        let mut h = approved_wake();
+        h.io.no_reader = true;
+        h.step(Action::CheckSubscription);
+        h.step(revoke);
+        h.io.no_reader = false;
+        h.step(Action::CheckSubscription);
+        assert!(!h.wake && !h.io.lease_wake);
+        h.step(Action::Dot(true));
+        h.step(Action::HermesChats(true));
+        h.step(Action::HermesPosts(true));
+        h.step(Action::HermesPrompts(true));
+        assert!(h.io.lease_posts && h.io.lease_prompts && !h.io.lease_wake);
+    }
+}
+
+#[test]
+fn wake_requested_while_not_ready_is_not_a_deferred_grant() {
+    let mut h = approved_wake();
+    h.step(Action::HermesWake(false));
+    h.io.no_prompts = true;
+    h.step(Action::HermesWake(true));
+    assert!(!h.wake && !h.io.lease_wake);
+    h.step(Action::Quit);
+    h.io.no_prompts = false;
+    h.step(enable_saved());
+    assert!(h.io.lease_posts && h.io.lease_prompts && !h.io.lease_wake);
 }
 
 #[test]

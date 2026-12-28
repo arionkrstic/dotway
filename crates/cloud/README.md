@@ -22,8 +22,9 @@ The plugin's authenticated HTTP `/mcp` handles events, `report_progress`,
 
 Use `report_progress` for temporary blockers. An answer settles the initial wait,
 not the request thread. To continue after an answer, call `reply_to_app` with the
-same `request_id`, new `text` and a unique `followup_key` (1–128 bytes). Reuse
-that key and text for an identical retry. Follow-ups are text only. Read
+same `request_id` and new `text`. Identical unkeyed answers are deduplicated.
+To repeat text intentionally, supply a unique `followup_key` (1–128 bytes) and
+reuse it on retries. Follow-ups are text only. Read
 `bridge_receipt` with the original local key or reload the ACP session for later
 answers. Explicit session closure, revocation and file limits still apply.
 For a separate owner-requested turn, check `agent_capabilities` on `hermes-desktop`

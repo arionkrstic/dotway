@@ -269,6 +269,26 @@ async fn round_trip() {
     assert_eq!(c.receive(&scope()).unwrap().unwrap().text, "unblocked");
     assert!(c.receive(&scope()).unwrap().is_none());
     assert_eq!(f.0.lock().unwrap().len(), 3);
+    let plain =
+        json!({"name":"reply_to_app","arguments":{"request_id":id,"text":"ordinary later answer"}});
+    for msg in [&plain, &reply, &plain] {
+        assert_eq!(
+            rpc(&c, &t, "tools/call", msg.clone()).await["result"]["isError"],
+            false
+        );
+    }
+    drop(c);
+    let c = open(&path, f.clone());
+    assert_eq!(
+        rpc(&c, &t, "tools/call", plain).await["result"]["isError"],
+        false
+    );
+    assert!(c.receive(&other).unwrap().is_none());
+    assert_eq!(
+        c.receive(&scope()).unwrap().unwrap().text,
+        "ordinary later answer"
+    );
+    assert!(c.receive(&scope()).unwrap().is_none());
     let late = send(&c, "late").unwrap();
     c.close_session(&scope()).unwrap();
     assert!(rpc(&c, &t, "tools/call", follow).await["error"].is_object());

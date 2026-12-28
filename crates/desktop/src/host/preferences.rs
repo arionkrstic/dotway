@@ -102,12 +102,27 @@ impl<B: Backend> Host<B> {
             },
         };
         let same = available && self.scope.as_ref() == Some(&scope);
-        let mut wanted = Choices::default();
+        let mut wanted = if same {
+            Choices {
+                local: self.allowed,
+                dot: self.dot,
+                chats: self.chats,
+                posts: self.posts,
+                wake: self.wake,
+                prompts: self.prompts,
+                files: self.files,
+            }
+        } else {
+            Choices::default()
+        };
         if let Some(saved) = self.io.preferences() {
             if !available || !scope.durable() || saved.scope != scope {
                 self.forget()?;
-            } else if matches!(action, Action::Enable { .. }) && self.scope.is_none() {
-                // Loading an identity alone never starts a route or grants access.
+            } else if (same && self.suspended.is_none())
+                || (self.scope.is_none() && matches!(action, Action::Enable { .. }))
+            {
+                // The live lease reflects readiness, not the owner's full consent.
+                // Only an explicit enable can restore an inactive identity.
                 wanted = saved.choices;
             }
         }
@@ -127,23 +142,12 @@ impl<B: Backend> Host<B> {
             self.files = false;
             // An action queued against the old scope cannot grant the new one.
             return Ok(());
-        } else if same {
-            wanted = Choices {
-                local: self.allowed,
-                dot: self.dot,
-                chats: self.chats,
-                posts: self.posts,
-                wake: self.wake,
-                prompts: self.prompts,
-                files: self.files,
-            };
-            if let Some(previous) = self.suspended.take() {
-                if passive {
-                    wanted = previous;
-                } else {
-                    self.io.access(false, false, &scope)?;
-                    self.forget()?;
-                }
+        } else if same && let Some(previous) = self.suspended.take() {
+            if passive {
+                wanted = previous;
+            } else {
+                self.io.access(false, false, &scope)?;
+                self.forget()?;
             }
         }
 
@@ -160,8 +164,8 @@ impl<B: Backend> Host<B> {
             wanted = Choices::default();
         }
 
+        let explicit = wanted.update(action);
         let mut next = wanted;
-        let explicit = next.update(action);
         next.local &= available && subscribed;
         next.dot &= available && subscribed;
         next.chats = next.dot && next.chats && self.io.chats_available()?;
@@ -191,10 +195,19 @@ impl<B: Backend> Host<B> {
         if changed || next.wake != self.wake {
             self.io.set_wake(next.wake);
         }
-        if explicit {
+        // Keep existing consent across readiness gaps, but never queue an
+        // unavailable opt-in to take effect later.
+        let accepted = match action {
+            Action::HermesChats(true) => next.chats,
+            Action::HermesPosts(true) => next.posts,
+            Action::HermesPrompts(true) => next.prompts,
+            Action::HermesWake(true) => next.wake,
+            _ => explicit,
+        };
+        if accepted {
             let saved = (active && scope.durable()).then(|| Preferences {
                 scope: scope.clone(),
-                choices: next,
+                choices: wanted,
             });
             if self.io.preferences() != saved.as_ref() {
                 self.io.save_preferences(saved)?;

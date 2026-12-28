@@ -139,28 +139,32 @@ async def _submit_wake(endpoint, scope, session, prompt, submission_id):
                 ours.append(item)
             if len(ours) > 1:
                 raise RuntimeError
-            expected_id = None
+            admission = None
             if ours:
                 existing = ours[0]
                 if existing.get('text') != prompt:
                     raise ValueError
                 if existing.get('status') not in ('queued', 'started'):
                     raise RuntimeError
-                expected_id, _ = _check_admission(existing, endpoint, session)
+                admission = _check_admission(existing, endpoint, session)
             if running and not (ours and ours[0].get('status') == 'started'):
                 raise RuntimeError
-            # Re-check visibility/eligibility immediately before submitting.
+            # Re-check visibility/eligibility before submission or confirmation.
             rechecked = _require_desktop_session(session)
             if rechecked.hermes_home_key != scope.hermes_home_key:
                 raise PermissionError
-            receipt = await client.rpc(
-                'prompt.submit',
-                session_id=session,
-                text=prompt,
-                submission_id=submission_id,
-                _timeout=_WAKE_RPC_TIMEOUT,
-            )
-            admission_id, sequence = _check_admission(receipt, endpoint, session, expected_id)
+            # A matching queued or started admission needs only a receipt check.
+            # Never replay the write if confirmation fails.
+            if admission is None:
+                receipt = await client.rpc(
+                    'prompt.submit',
+                    session_id=session,
+                    text=prompt,
+                    submission_id=submission_id,
+                    _timeout=_WAKE_RPC_TIMEOUT,
+                )
+                admission = _check_admission(receipt, endpoint, session)
+            admission_id, sequence = admission
             confirmed = await client.rpc(
                 'prompt.receipt',
                 session_id=session,

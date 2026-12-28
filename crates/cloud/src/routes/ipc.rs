@@ -111,6 +111,34 @@ pub enum Protocol {
     Mcp,
     Acp,
 }
+// A receipt lookup can set delivery before the server finishes constructing the
+// tool result. Flushing an error instead must not acknowledge the pending reply.
+fn successful_delivery(mode: Protocol, output: &[u8]) -> bool {
+    let Some(frame) = output.strip_suffix(b"\n") else {
+        return false;
+    };
+    let frame = match mode {
+        Protocol::Mcp => frame,
+        // ACP may precede its result with session/update notifications.
+        Protocol::Acp => frame.rsplit(|&b| b == b'\n').next().unwrap_or_default(),
+    };
+    let Ok(reply) = serde_json::from_slice::<Value>(frame) else {
+        return false;
+    };
+    let result = &reply["result"];
+    reply["jsonrpc"] == "2.0"
+        && is_valid_id(&reply["id"])
+        && reply.get("error").is_none()
+        && result.is_object()
+        && match mode {
+            Protocol::Mcp => {
+                matches!(result.get("isError"), None | Some(Value::Bool(false)))
+                    && result["content"].as_array().is_some_and(|v| !v.is_empty())
+            }
+            Protocol::Acp => true,
+        }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Ticket {
     port: u16,
@@ -246,7 +274,7 @@ impl Local {
         while !self.stopped() {
             // Permission can change while the client is idle. Sample it when
             // the length arrives, before allocating the encrypted frame.
-            let input = pipe.receive_bounded(|| {
+            let input = pipe.receive_request(|| {
                 if permissions.send && client.files_enabled() {
                     MAX_ATTACHMENT_FRAME
                 } else {
@@ -325,7 +353,7 @@ impl Local {
                 return Err(invalid());
             }
             if let Some(id) = client.delivery.lock().map_err(|_| invalid())?.take()
-                && !output.is_empty()
+                && successful_delivery(self.mode, &output)
             {
                 self.cloud
                     .update(|l| {
@@ -595,6 +623,7 @@ fn invalid() -> io::Error {
 // direction and sequence. No capability bytes are sent on the socket.
 struct Pipe {
     stream: TcpStream,
+    read_timeout: Duration,
     cipher: Aes256Gcm,
     context: Vec<u8>,
     server: bool,
@@ -618,6 +647,7 @@ impl Pipe {
         .concat();
         let mut pipe = Self {
             stream,
+            read_timeout: Duration::from_secs(10),
             cipher: Aes256Gcm::new((&key).into()),
             context,
             server,
@@ -630,9 +660,22 @@ impl Pipe {
             pipe.send_limit(&[], 0)?;
             pipe.receive_limit(0)?;
         }
-        pipe.stream
-            .set_read_timeout(Some(Duration::from_secs(if server { 3600 } else { 120 })))?;
+        pipe.read_timeout = Duration::from_secs(120);
         Ok(pipe)
+    }
+    // Between requests no reply is valid. Detect a stale ticket without consuming
+    // any bytes or trying to reconnect and replay a potentially dispatched call.
+    fn check_idle(&self) -> io::Result<()> {
+        self.stream.set_nonblocking(true)?;
+        let probe = self.stream.peek(&mut [0]);
+        self.stream.set_nonblocking(false)?;
+        match probe {
+            Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) => Err(invalid()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
+            Err(e) => Err(e),
+        }
     }
     fn aad(&mut self, sending: bool) -> Vec<u8> {
         let mut data = self.context.clone();
@@ -664,19 +707,47 @@ impl Pipe {
         self.receive_limit(MAX_NORMAL_PIPE)
     }
     fn receive_limit(&mut self, max: usize) -> io::Result<Vec<u8>> {
-        self.receive_bounded(|| max)
-    }
-    fn receive_bounded(&mut self, limit: impl FnOnce() -> usize) -> io::Result<Vec<u8>> {
+        let deadline = Instant::now() + self.read_timeout;
         let mut len = [0; 4];
-        self.stream.read_exact(&mut len)?;
+        self.read_before(&mut len, deadline)?;
+        self.receive_body(len, max, deadline)
+    }
+    fn receive_request(&mut self, limit: impl FnOnce() -> usize) -> io::Result<Vec<u8>> {
+        // Only an authenticated server waiting for a new request may idle.
+        // The listener's control socket interrupts this read on shutdown.
+        let mut len = [0; 4];
+        self.stream.set_read_timeout(None)?;
+        self.stream.read_exact(&mut len[..1])?;
+        let deadline = Instant::now() + self.read_timeout;
+        self.read_before(&mut len[1..], deadline)?;
+        self.receive_body(len, limit(), deadline)
+    }
+    fn read_before(&mut self, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+        // A peer trickling bytes must not renew the budget for a partial frame.
+        while !buf.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.stream.set_read_timeout(Some(remaining))?;
+            match self.stream.read(buf) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => buf = &mut buf[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    fn receive_body(&mut self, len: [u8; 4], max: usize, deadline: Instant) -> io::Result<Vec<u8>> {
         let len = u32::from_be_bytes(len) as usize;
-        if len > limit().saturating_add(16) {
+        if len > max.saturating_add(16) {
             return Err(invalid());
         }
         let mut nonce = [0; 12];
-        self.stream.read_exact(&mut nonce)?;
+        self.read_before(&mut nonce, deadline)?;
         let mut msg = vec![0; len];
-        self.stream.read_exact(&mut msg)?;
+        self.read_before(&mut msg, deadline)?;
         let aad = self.aad(false);
         self.cipher
             .decrypt(
@@ -755,25 +826,7 @@ pub fn stdio(ticket: &[u8]) -> io::Result<()> {
             match frames.recv_timeout(Duration::from_secs(1)) {
                 Ok(frame) => break frame?,
                 Err(RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
-                Err(RecvTimeoutError::Timeout) => {
-                    // No response is valid between requests. Peek without consuming bytes.
-                    pipe.stream.set_nonblocking(true)?;
-                    let probe = pipe.stream.peek(&mut [0]);
-                    pipe.stream.set_nonblocking(false)?;
-                    match probe {
-                        Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                        Ok(_) => return Err(invalid()),
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                            ) =>
-                        {
-                            ()
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
+                Err(RecvTimeoutError::Timeout) => pipe.check_idle()?,
             }
         };
         if line.is_empty() {
@@ -786,6 +839,8 @@ pub fn stdio(ticket: &[u8]) -> io::Result<()> {
         if large && !eligible_request_bytes(&line) {
             return Err(invalid());
         }
+        // Stdin can win the race with the next idle probe after a restart.
+        pipe.check_idle()?;
         pipe.send_limit(
             &line,
             if large {
@@ -817,6 +872,90 @@ mod tests {
                 body: json!({"challenge": v["challenge"]}),
             })
         }
+    }
+
+    fn connected_pipes() -> (Pipe, Pipe) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            Pipe::connect(listener.accept().unwrap().0, [7; 32], true).unwrap()
+        });
+        let client = Pipe::connect(TcpStream::connect(addr).unwrap(), [7; 32], false).unwrap();
+        (server.join().unwrap(), client)
+    }
+
+    #[test]
+    fn idle_client_can_send_late_request_but_partial_header_expires() {
+        let (mut server, mut client) = connected_pipes();
+        let timeout = Duration::from_millis(150);
+        server.read_timeout = timeout;
+        server.stream.set_read_timeout(Some(timeout)).unwrap();
+        let peer = thread::spawn(move || {
+            thread::sleep(timeout * 3);
+            client.check_idle().unwrap();
+            client.send(b"late").unwrap();
+            client.read_timeout = Duration::from_secs(3);
+            assert_eq!(client.receive().unwrap(), b"ok");
+            client.stream.write_all(&[0]).unwrap();
+            // Keep the socket open until the server times out or this guard expires.
+            assert!(client.receive().is_err());
+        });
+        assert_eq!(server.receive_request(|| 4).unwrap(), b"late");
+        server.send(b"ok").unwrap();
+        let error = server.receive_request(|| 4).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+        drop(server);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn listener_shutdown_interrupts_idle_read_and_invalidates_relay() {
+        let (mut server, client) = connected_pipes();
+        let control = server.stream.try_clone().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            tx.send(server.receive_request(|| 4)).unwrap();
+        });
+        client.check_idle().unwrap();
+        control.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap().is_err());
+        worker.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client.check_idle().is_ok() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn flush_only_confirms_successful_delivery() {
+        let ok = json!({
+            "jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"answer"}]}
+        });
+        let mut tool_error = ok.clone();
+        tool_error["result"]["isError"] = json!(true);
+        let rpc_error = json!({
+            "jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid parameters"}
+        });
+        let delivered = |v: &Value| successful_delivery(Protocol::Mcp, format!("{v}\n").as_bytes());
+        assert!(delivered(&ok));
+        assert!(!delivered(&rpc_error));
+        assert!(!delivered(&tool_error));
+        assert!(!delivered(&json!({"jsonrpc":"2.0","id":1,"result":{}})));
+        assert!(!successful_delivery(Protocol::Mcp, b""));
+        let update = json!({"jsonrpc":"2.0","method":"session/update"});
+        let end = json!({"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}});
+        assert!(successful_delivery(
+            Protocol::Acp,
+            format!("{update}\n{end}\n").as_bytes()
+        ));
+        assert!(!successful_delivery(
+            Protocol::Acp,
+            format!("{update}\n{rpc_error}\n").as_bytes()
+        ));
     }
 
     #[test]

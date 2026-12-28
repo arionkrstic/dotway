@@ -166,6 +166,15 @@ fn request(python: &Path, workspace: &Path, input: Value, stop: &AtomicBool) -> 
     invoke(python, workspace, input, stop, false)
 }
 
+fn invoke_timeout(posting: bool, input: &Value) -> Duration {
+    // Discovery, four gateway calls and detach can take 25s before startup costs.
+    if posting && input.get("wake").and_then(Value::as_bool) == Some(true) {
+        Duration::from_secs(35)
+    } else {
+        TIMEOUT
+    }
+}
+
 fn invoke(
     python: &Path,
     workspace: &Path,
@@ -173,7 +182,7 @@ fn invoke(
     stop: &AtomicBool,
     posting: bool,
 ) -> Result<Value> {
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + invoke_timeout(posting, &input);
     let check = || {
         if stop.load(Ordering::Acquire) {
             Err(Error::Disconnected)
@@ -283,6 +292,13 @@ fn invoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_budget_covers_discovery_four_rpcs_and_detach() {
+        assert!(invoke_timeout(true, &json!({"wake":true})) > Duration::from_secs(25));
+        assert_eq!(invoke_timeout(true, &json!({})), TIMEOUT);
+        assert_eq!(invoke_timeout(false, &json!({"wake":true})), TIMEOUT);
+    }
 
     #[test]
     fn wake_requires_exact_admission_not_a_passive_receipt() {

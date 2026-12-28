@@ -8,11 +8,11 @@ fn catalog() -> Value {
     for (name, description, props, required) in [
         (
             "reply_to_app",
-            "Answer the original request_id. For blockers use report_progress. Even after a final answer, send text corrections or further results here with a fresh followup_key per update (reuse on retry). Never ask for a resend or post into another chat to continue. With sharing enabled, attach inline files, return originals by zero-based index, or pass uploaded_files staged via upload_app_file (mutually exclusive). Keep each HTTP request under 128 KiB.",
+            "Answer the original request_id. For temporary blockers use report_progress. Even after a final answer, send corrections or further results here with just the same request_id and new text. Identical unkeyed text retries are deduplicated. Never ask for a resend or post into another chat to continue. Only the first answer can include files: with sharing enabled, attach inline files, return originals by zero-based index, or pass uploaded_files staged via upload_app_file (mutually exclusive). Keep each HTTP request under 128 KiB.",
             json!({
                 "request_id": string,
                 "text": string,
-                "followup_key": {"type":"string","minLength":1,"maxLength":128,"description":"Only for a new text reply after the first answer."},
+                "followup_key": {"type":"string","minLength":1,"maxLength":128,"description":"Optional for text-only replies after the first answer. Use a fresh key to intentionally repeat text as a new update. Reuse the same key and text on retry."},
                 "files": Attachment::schema(),
                 "return_files": {"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"type":"integer","minimum":0,"maximum":3}},
                 "uploaded_files": {"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":255},"description":"Names of completed files staged with upload_app_file for this request."}
@@ -102,22 +102,17 @@ impl Ledger {
         {
             return Err(Error::Invalid);
         }
-        if kind == Kind::Final {
-            let modes = usize::from(a.get("files").is_some())
-                + usize::from(a.get("return_files").is_some())
-                + usize::from(a.get("uploaded_files").is_some());
-            if modes > 1 || (a.get("uploaded_files").is_some() && files.is_empty()) {
-                return Err(Error::Invalid);
-            }
+        let modes = usize::from(a.get("files").is_some())
+            + usize::from(a.get("return_files").is_some())
+            + usize::from(a.get("uploaded_files").is_some());
+        if modes > 1 || (a.get("uploaded_files").is_some() && files.is_empty()) {
+            return Err(Error::Invalid);
         }
         let text = field(a, "text", 65536)?;
-        let followup = kind == Kind::Final && a.get("followup_key").is_some();
-        let key = if followup {
-            if !files.is_empty()
-                || ["files", "return_files", "uploaded_files"]
-                    .iter()
-                    .any(|k| a.get(k).is_some())
-            {
+        let has_files = modes != 0 || !files.is_empty();
+        let explicit_followup = kind == Kind::Final && a.get("followup_key").is_some();
+        let key = if explicit_followup {
+            if has_files {
                 return Err(Error::Invalid);
             }
             field(a, "followup_key", 128)?
@@ -161,12 +156,26 @@ impl Ledger {
             (Some(id.to_owned()), ch)
         };
         let success = json!({"content":[{"type":"text","text":"Accepted"}],"structuredContent":{"accepted":true,"request_id":request_id},"isError":false});
-        if let Some(i) = self.inbox.iter().find(|i| {
+        let mut prior = self.inbox.iter().filter(|i| {
             i.message.kind == kind
                 && i.key == key
                 && i.message.request_id == request_id
                 && i.message.channel == channel
-        }) {
+        });
+        // Only the first answer owns the exchange files. Other unkeyed answers
+        // use exact text as their identity, including after delivery or restart.
+        let first = prior.next();
+        let implicit_followup = kind == Kind::Final
+            && key.is_empty()
+            && !has_files
+            && first.is_some_and(|i| i.message.text != text);
+        let existing = if implicit_followup {
+            prior.find(|i| i.message.text == text)
+        } else {
+            first
+        };
+        let followup = explicit_followup || implicit_followup;
+        if let Some(i) = existing {
             let same_files = followup
                 || kind != Kind::Final
                 || entry
@@ -336,7 +345,7 @@ impl Cloud {
                 } else if name == "upload_app_file" {
                     "The request is closed or this upload conflicts with earlier metadata or chunk bytes. Use identical parameters on retry."
                 } else {
-                    "Check request_id and reuse identical payloads for retries. For a new text reply after an answer, use reply_to_app with the same request_id and a fresh followup_key. Explicitly closed sessions cannot receive replies."
+                    "Check request_id and retry only with the identical payload and key, if any. After an answer, use reply_to_app with the original request_id and new text only. Files are limited to the first answer. Explicitly closed sessions cannot receive replies."
                 },
             ),
             Err(Error::Conflict) => fail(-32000, "Request closed or idempotency conflict"),
@@ -353,7 +362,7 @@ impl Cloud {
                 -32602,
                 match name {
                     "reply_to_app" => {
-                        "Provide the original request_id and nonblank text (up to 65536 bytes). Use at most one of inline files, return_files, or completed uploaded_files."
+                        "Provide the original request_id and nonblank text (up to 65536 bytes). Only the first answer may include inline files, return_files, or completed uploaded_files (choose one). Optional followup_key (1–128 bytes) is for later text-only replies."
                     }
                     "read_app_file" => {
                         "Provide the original request_id, a zero-based attachment index (0–3), and an optional byte offset."
@@ -424,6 +433,75 @@ mod tests {
 
     fn request(method: &str, params: Value) -> Value {
         json!({"jsonrpc":"2.0","id":7,"method":method,"params":params})
+    }
+
+    fn admitted_request() -> Ledger {
+        let mut ledger = Ledger::default();
+        ledger.entries.push(Entry {
+            delivered: false,
+            session: Session {
+                owner: "test".into(),
+                agent: "agent".into(),
+                session: "session".into(),
+            },
+            key: "original".into(),
+            channel: "default".into(),
+            text: "request".into(),
+            receipt: Receipt {
+                request_id: "r".into(),
+                status: Status::Admitted,
+            },
+            exchange: Some(Exchange::new("binding".into(), &[])),
+        });
+        ledger
+    }
+
+    fn reply(text: &str) -> Value {
+        json!({"name":"reply_to_app","arguments":{"request_id":"r","text":text}})
+    }
+
+    #[test]
+    fn unkeyed_replies_deduplicate_across_intervening_answers() {
+        let mut ledger = admitted_request();
+        let mut keyed = reply("correction");
+        keyed["arguments"]["followup_key"] = json!("k");
+        assert_eq!(ledger.call(&keyed, vec![]), Err(Error::Conflict));
+        ledger.call(&reply("blocked"), vec![]).unwrap();
+        ledger.call(&reply("ready"), vec![]).unwrap();
+        ledger.inbox[1].take();
+        ledger.call(&keyed, vec![]).unwrap();
+        ledger.call(&reply("done"), vec![]).unwrap();
+        for retry in [reply("ready"), reply("blocked"), keyed.clone(), reply("done")] {
+            ledger.call(&retry, vec![]).unwrap();
+        }
+        keyed["arguments"]["text"] = json!("changed");
+        assert_eq!(ledger.call(&keyed, vec![]), Err(Error::Conflict));
+        assert_eq!(ledger.inbox.len(), 4);
+        assert!(ledger.inbox[1].taken);
+        assert!(ledger.entries[0].receipt.status == Status::Complete);
+    }
+
+    #[test]
+    fn text_followups_do_not_replace_or_inherit_first_answer_files() {
+        let mut ledger = admitted_request();
+        let files = vec![Attachment {
+            name: "notes.txt".into(),
+            mime_type: "text/plain".into(),
+            data: "aGk=".into(),
+        }];
+        let mut first = reply("attached");
+        first["arguments"]["files"] = json!(files);
+        ledger.call(&first, files.clone()).unwrap();
+        for text in ["ready", "done", "ready"] {
+            ledger.call(&reply(text), vec![]).unwrap();
+        }
+        ledger.call(&first, files.clone()).unwrap();
+        let mut late = first.clone();
+        late["arguments"]["text"] = json!("ready");
+        assert_eq!(ledger.call(&late, files.clone()), Err(Error::Conflict));
+        assert_eq!(ledger.call(&reply("attached"), vec![]), Err(Error::Conflict));
+        assert_eq!(ledger.inbox.len(), 3);
+        assert_eq!(ledger.entries[0].exchange.as_ref().unwrap().reply, files);
     }
 
     #[test]

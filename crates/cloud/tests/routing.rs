@@ -330,6 +330,24 @@ fn main() {
 fn tool(name: &str, a: Value) -> Value {
     json!({"name":name,"arguments":a})
 }
+fn assert_thread(record: &Value, late: &Value) {
+    assert_eq!(record["requestId"], "k");
+    assert_eq!(record["receipt"]["request_id"], late["request_id"]);
+    assert_eq!(record["receipt"]["status"], "Complete");
+    let messages = record["messages"].as_array().unwrap();
+    let expected = [
+        ("Progress", "working"),
+        ("Final", "from Dot"),
+        ("Final", late["text"].as_str().unwrap()),
+        ("Final", "follow-up"),
+    ];
+    assert_eq!(messages.len(), expected.len(), "{record}");
+    for (message, (kind, text)) in messages.iter().zip(expected) {
+        assert_eq!(message["request_id"], late["request_id"]);
+        assert_eq!(message["kind"], kind);
+        assert_eq!(message["text"], text);
+    }
+}
 async fn desktop_permissions() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
@@ -937,6 +955,7 @@ async fn run() {
     );
     rpc(&c, &t, "events/subscribe", sub()).await;
     let mut acp_id = Value::Null;
+    let mut late_replies = Vec::new();
     for mode in [Protocol::Mcp, Protocol::Acp] {
         c.set_file_access(matches!(mode, Protocol::Acp));
         let ipc = host.listen("dev", mode).unwrap();
@@ -990,7 +1009,11 @@ async fn run() {
             write(
                 3,
                 "session/prompt",
-                json!({"sessionId":s,"prompt":[{"type":"text","text":"hi"},{"type":"resource","resource":{"uri":"dotway://share/report.bin","mimeType":"application/octet-stream","blob":"AAH/Ag=="}}]}),
+                // Reuse the MCP request key in a different session of the same profile.
+                json!({"sessionId":s,"_meta":{"dotbridge/requestId":"k"},"prompt":[
+                    {"type":"text","text":"hi"},
+                    {"type":"resource","resource":{"uri":"dotway://share/report.bin","mimeType":"application/octet-stream","blob":"AAH/Ag=="}}
+                ]}),
             );
         }
         let mut id = Value::Null;
@@ -1067,6 +1090,14 @@ async fn run() {
         }
         let r = read();
         assert!(r.to_string().contains("from Dot"), "{r}");
+        if !mcp {
+            let attachment = read();
+            assert_eq!(
+                attachment["params"]["update"]["content"]["resource"]["blob"], "AAH/Ag==",
+                "{attachment}"
+            );
+            assert_eq!(read()["result"]["stopReason"], "end_turn");
+        }
         for _ in 0..100 {
             if c.health().unwrap().completed == if mcp { 1 } else { 2 } {
                 break;
@@ -1075,17 +1106,22 @@ async fn run() {
         }
         assert_eq!(c.health().unwrap().stage, 4);
         assert_eq!(c.health().unwrap().completed, if mcp { 1 } else { 2 });
-        for _ in 0..2 {
-            let args = json!({"request_id": id, "text":"follow-up", "followup_key":"extra"});
-            let result = call("reply_to_app", args).await;
-            assert!(result["result"].is_object(), "{result}");
+        // An old client knows only the original request ID, even after the turn ended.
+        let text = if mcp { "MCP result" } else { "ACP result" };
+        let late = json!({"request_id":id,"text":text});
+        let keyed = json!({"request_id":id,"text":"follow-up","followup_key":"extra"});
+        for args in [&late, &late, &keyed, &keyed] {
+            let result = call("reply_to_app", args.clone()).await;
+            assert_eq!(result["result"]["structuredContent"]["accepted"], true, "{result}");
         }
         if mcp {
+            write(7, "tools/call", tool("bridge_receipt", json!({"requestId":"k"})));
+            assert_thread(&read()["result"]["structuredContent"]["record"], &late);
             write(4, "tools/call", msg);
             assert!(read()["error"].is_object());
             write(5, "tools/call", tool("bridge_history", json!({"limit":10})));
-            let history = read().to_string();
-            assert!(history.contains("Complete") && history.contains("follow-up"), "{history}");
+            let history = read();
+            assert_thread(&history["result"]["structuredContent"]["records"][0], &late);
             host.pause(true).unwrap();
             write(
                 6,
@@ -1095,13 +1131,16 @@ async fn run() {
             assert!(read()["error"].is_object());
             host.pause(false).unwrap();
         } else {
-            let attachment = read();
-            assert_eq!(
-                attachment["params"]["update"]["content"]["resource"]["blob"], "AAH/Ag==",
-                "{attachment}"
+            write(
+                4,
+                "_dotbridge/receipt",
+                json!({"sessionId":acp_id,"requestId":"k"}),
             );
-            assert_eq!(read()["result"]["stopReason"], "end_turn");
+            let receipt = read();
+            let record = serde_json::from_str(receipt["result"]["record"].as_str().unwrap()).unwrap();
+            assert_thread(&record, &late);
         }
+        late_replies.push(late);
         assert_eq!(f.0.lock().unwrap().len(), before + 1);
         if mcp {
             // The client keeps stdin open between calls. Don't leave it advertising stale tools.
@@ -1132,6 +1171,11 @@ async fn run() {
     assert!(h.listen("dev", Protocol::Mcp).is_err());
     h.pause(false).unwrap();
     let before = f.0.lock().unwrap().len();
+    // Retry the earlier unkeyed answers after an intervening reply and restart.
+    for late in &late_replies {
+        let result = rpc(&restarted, &t, "tools/call", tool("reply_to_app", late.clone())).await;
+        assert_eq!(result["result"]["structuredContent"]["accepted"], true, "{result}");
+    }
     let retry = |mode, requests: Vec<Value>| {
         let ipc = h.listen("dev", mode).unwrap();
         let file = cwd.join("retry-ticket");
@@ -1165,6 +1209,7 @@ async fn run() {
         r.contains("Complete")
             && r.contains("working")
             && !r.contains("unrelated")
+            && !r.contains("ACP result")
             && r.contains("already claimed"),
         "{r}"
     );
@@ -1173,6 +1218,7 @@ async fn run() {
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .find(|v| v["id"] == 2)
         .unwrap();
+    assert_thread(&receipt["result"]["structuredContent"]["record"], &late_replies[0]);
     let text = receipt["result"]["content"][0]["text"].as_str().unwrap();
     assert_eq!(
         receipt["result"]["structuredContent"]["record"],
@@ -1217,7 +1263,7 @@ async fn run() {
     );
     for (i, role, text) in [
         (2, "user_message_chunk", "hi"),
-        (3, "agent_message_chunk", "from Dot\n\nfollow-up"),
+        (3, "agent_message_chunk", "from Dot\n\nACP result\n\nfollow-up"),
     ] {
         assert_eq!(frames[i]["method"], "session/update");
         assert_eq!(frames[i]["params"]["sessionId"], acp_id);
@@ -1228,7 +1274,13 @@ async fn run() {
     assert_eq!(frames[4]["id"], 12);
     assert_eq!(frames[4]["result"], json!({}));
     let r = retry(Protocol::Acp, resume.clone());
-    assert!(r.contains("Complete") && !r.contains("unrelated"), "{r}");
+    assert!(
+        r.contains("Complete")
+            && r.contains("ACP result")
+            && !r.contains("MCP result")
+            && !r.contains("unrelated"),
+        "{r}"
+    );
     restarted
         .close_session(&Session {
             owner: "owner".into(),

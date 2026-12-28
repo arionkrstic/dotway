@@ -625,16 +625,20 @@ class ReportWakeTest(unittest.TestCase):
         })
         self.assertEqual(self.gw.detached[-1], ('desktop', 'sub-desktop-1', None))
 
-        # Retry while queued: accepted, still only 1 admission.
-        self.assert_accepted('desktop', 'wake-1', tricky)
-        self.assertEqual(len(self.gw.admissions), 1)
-
-        # Retry while started (running): accepted, still only 1 admission.
+        # Gateway deduplication can hide a replay. Check the actual RPCs.
         stored = next(iter(self.gw.admissions.values()))
-        stored['status'] = 'started'
-        stored['execution_generation'] = 3
-        self.assert_accepted('desktop', 'wake-1', tricky)
-        self.assertEqual(len(self.gw.admissions), 1)
+        for status, generation in [('queued', None), ('started', 3)]:
+            with self.subTest(status=status):
+                stored.update(status=status, execution_generation=generation)
+                self.gw.calls.clear()
+                self.assert_accepted('desktop', 'wake-1', tricky)
+                self.assertEqual([m for m, _ in self.gw.calls], [
+                    'runtime.describe', 'session.resume', 'prompt.receipt', 'session.detach',
+                ])
+                self.assertEqual(self.gw.calls[2][1], {
+                    'session_id': 'desktop', 'admission_id': stored['admission_id'],
+                })
+                self.assertEqual(len(self.gw.admissions), 1)
 
         # Changed text with same request_id while started: fails closed, no prompt.submit sent.
         self.gw.calls.clear()
@@ -660,6 +664,26 @@ class ReportWakeTest(unittest.TestCase):
         self.gw.calls.clear()
         self.assert_accepted('local-gui', 'wake-gui', 'hello gui')
         self.assertEqual(self.gw.calls[2][1]['session_id'], 'local-gui')
+
+    def test_pending_admission_receipt_failure_never_resubmits(self):
+        payload = {'session': 'desktop', 'request_id': 'pending', 'text': 'hi', 'wake': True}
+        before = snapshot_counts(self.env, ['desktop'])
+        self.assert_accepted('desktop', 'pending', 'hi')
+        stored = next(iter(self.gw.admissions.values()))
+        receipt = {k: v for k, v in stored.items() if not k.startswith('_')}
+        for label, reply in [
+            ('missing', self.gw._err('not_found')),
+            ('wrong-id', {'result': {**receipt, 'admission_id': 'other'}}),
+            ('wrong-sequence', {'result': {**receipt, 'sequence': receipt['sequence'] + 1}}),
+        ]:
+            with self.subTest(case=label):
+                self.gw.calls.clear()
+                self.gw.receipt_override = lambda _, result=reply: result
+                self.assert_denied(payload)
+                self.assertEqual([m for m, _ in self.gw.calls], [
+                    'runtime.describe', 'session.resume', 'prompt.receipt', 'session.detach',
+                ])
+        self.assertEqual(snapshot_counts(self.env, ['desktop']), before)
 
     def test_compressed_desktop_session_requires_exact_identity(self):
         self.assert_accepted('comp-root', 'wake-comp', 'summary please')

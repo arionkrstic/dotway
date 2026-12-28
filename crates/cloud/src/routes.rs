@@ -103,20 +103,32 @@ impl Profile {
         }
         Ok(())
     }
-    fn wake_guidance(&self) -> &'static str {
-        if self.allows("agent_post_and_wake") {
-            "For a new owner-requested turn use agent_post_and_wake instead of agent_post. Never repeat a stored report."
+    fn workspace_history(&self) -> bool {
+        let agent = self.policy.agent;
+        self.policy.workspace_history == Some(true) && agent.list && agent.load && agent.history
+    }
+
+    fn wake_guidance(&self, report_wake: bool) -> String {
+        let step = if report_wake {
+            "For a new owner-requested Hermes turn, use agent_post_and_wake instead of agent_post. This requires a running Hermes gateway and the exact existing idle chat. Permission alone does not confirm readiness."
+        } else if !self.workspace_history()
+            || self.posts.is_none()
+            || self.prompts.is_none()
+            || self.wake.is_none()
+        {
+            "Wake is not configured on this connection. If the owner requested a turn, report the blocker without posting."
         } else if !self.allows("agent_post") {
-            "Check visible chat and report permissions in Settings > Session access."
+            "Wake is unavailable. Ask the owner to check ‘Dot can post reports to these chats’ in Settings > Session access."
         } else if !self
             .prompts
             .as_ref()
             .is_some_and(|v| v.load(Ordering::SeqCst))
         {
-            "Wake needs Dot can run and stop tasks in Settings, then Dot can wake Hermes for reports in Session access."
+            "Wake is unavailable. Ask the owner to check ‘Dot can run and stop tasks’ in Settings, then ‘Dot can wake Hermes for reports’ in Session access."
         } else {
-            "Wake requires Dot can wake Hermes for reports in Settings > Session access."
-        }
+            "Wake is unavailable. Ask the owner to check ‘Dot can wake Hermes for reports’ in Settings > Session access."
+        };
+        format!("{step} Never fall back to agent_post or resend a stored or uncertain report.")
     }
 
     fn allows(&self, name: &str) -> bool {
@@ -133,10 +145,7 @@ impl Profile {
             && self.policy.workspace_history != Some(true);
         let post = self.native
             && self.policy.id == "hermes-desktop"
-            && p.list
-            && p.load
-            && p.history
-            && self.policy.workspace_history == Some(true)
+            && self.workspace_history()
             && self
                 .posts
                 .as_ref()
@@ -502,12 +511,12 @@ impl a::Ledger for Claims {
 const ACTIONS: [(&str, &str, &[&str]); 14] = [
     (
         "agent_capabilities",
-        "Check negotiated actions for an approved ACP adapter or native reader. Does not create a session or send a prompt.",
+        "Check negotiated support without sending a prompt. Before an owner-requested Hermes turn, check reportWake and wakeNextStep on hermes-desktop. If unavailable, report the blocker without posting.",
         &[],
     ),
     (
         "agent_profile",
-        "Show approved profile capabilities without launching the agent.",
+        "Show approved actions without launching the agent. On hermes-desktop check reportWake and wakeNextStep before posting. For an owner-requested turn use agent_post_and_wake only if permitted, never agent_post.",
         &[],
     ),
     (
@@ -562,12 +571,12 @@ const ACTIONS: [(&str, &str, &[&str]); 14] = [
     ),
     (
         "agent_post",
-        "Passive storage only. For a reply or correction use reply_to_app on the original request, even after completion. For an owner-requested turn check agent_capabilities.reportWake and use agent_post_and_wake instead. Use a unique request_id. Never resend an uncertain post.",
+        "Passive storage only; starts no turn. For replies or corrections use reply_to_app with the original request_id, even after completion. For an owner-requested Hermes turn check agent_capabilities.reportWake and use agent_post_and_wake instead. Never use this as a fallback. Use a unique request_id. Never resend an uncertain post.",
         &["session", "request_id", "text"],
     ),
     (
         "agent_post_and_wake",
-        "Post a labeled external report to an exact existing hermes-desktop chat and wake Hermes. Use only for an owner-requested wake; never trigger a reply loop or chain automatic replies. Use a unique request_id. Never resend an uncertain post.",
+        "Only for an owner-requested wake with reportWake true: send a labeled external report to the exact existing idle hermes-desktop chat instead of agent_post. Requires a running Hermes gateway. Use a unique request_id. Accepted means admission, not completion. Never resend or fall back to passive posting; never trigger a reply loop or chain automatic replies.",
         &["session", "request_id", "text"],
     ),
 ];
@@ -1212,10 +1221,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
     })?;
     let session = args["session"].as_str().unwrap_or_default();
     let request = args["request"].as_str().unwrap_or_default();
-    let workspace_history = p.policy.workspace_history == Some(true)
-        && p.policy.agent.list
-        && p.policy.agent.load
-        && p.policy.agent.history;
+    let workspace_history = p.workspace_history();
     let needs_listing =
         name != "agent_session" && !session.is_empty() && !sessions.iter().any(|s| s == session);
     if needs_listing
@@ -1238,12 +1244,24 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             .filter(|a| p.allows(a.0))
             .map(|a| a.0)
             .collect();
-        if name == "agent_capabilities" {
-            json!({"profile":id,"protocol":"hermes-desktop","actions":actions,"readOnly":!p.allows("agent_post"),
-                "passivePost":p.allows("agent_post"),"reportWake":p.allows("agent_post_and_wake"),"wakeNextStep":p.wake_guidance(),"sessionList":p.allows("agent_list"),"sessionLoad":p.allows("agent_read"),"workspaceHistory":workspace_history})
+        let passive_post = actions.contains(&"agent_post");
+        let report_wake = actions.contains(&"agent_post_and_wake");
+        let mut info = json!({"profile":id,"actions":actions,"workspaceHistory":workspace_history});
+        if name == "agent_profile" {
+            info["approvedSessionCount"] =
+                json!((p.policy.agent.list && !workspace_history).then_some(sessions.len()));
         } else {
-            json!({"profile":id,"actions":actions,"workspaceHistory":workspace_history,"approvedSessionCount":(p.policy.agent.list && !workspace_history).then_some(sessions.len())})
+            info["protocol"] = json!("hermes-desktop");
+            info["sessionList"] = json!(p.allows("agent_list"));
+            info["sessionLoad"] = json!(p.allows("agent_read"));
         }
+        if p.native {
+            info["readOnly"] = json!(!passive_post);
+            info["passivePost"] = json!(passive_post);
+            info["reportWake"] = json!(report_wake);
+            info["wakeNextStep"] = json!(p.wake_guidance(report_wake));
+        }
+        info
     } else if p.native && matches!(name, "agent_post" | "agent_post_and_wake") {
         let _guard = p
             .client
@@ -1534,8 +1552,8 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
     }
     if name == "agent_post" {
         let hint = format!(
-            "Stored only. Do not repost. For a prior request, use reply_to_app with its original request_id and a fresh followup_key after an answer. {}",
-            p.wake_guidance()
+            "Stored only. No Hermes turn started. Do not repost or wake this report. To answer an existing app request, use reply_to_app with the original request_id, even after completion. {}",
+            p.wake_guidance(p.allows("agent_post_and_wake"))
         );
         content.push(json!({"type":"text","text":hint}));
     }
@@ -2313,6 +2331,7 @@ mod tests {
         let prompts = Arc::new(AtomicBool::new(false));
         let chats = Arc::new(AtomicBool::new(true));
         let posts = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new(AtomicBool::new(true));
         let host = cloud
             .desktop_routes_with_wake(
                 policy.to_string().as_bytes(),
@@ -2321,7 +2340,7 @@ mod tests {
                 chats.clone(),
                 true,
                 posts.clone(),
-                Arc::new(AtomicBool::new(true)),
+                wake.clone(),
             )
             .unwrap();
 
@@ -2370,31 +2389,39 @@ mod tests {
                 }),
             )
         };
-        let capabilities = |profile: &str| {
+        let discover = |name: &str, profile: &str| {
             action(
                 &cloud,
                 "access",
-                &json!({"name": "agent_capabilities", "arguments": {"profile": profile}}),
+                &json!({"name": name, "arguments": {"profile": profile}}),
             )
-            .unwrap()
         };
+        let check_discovery = |post: bool, can_wake: bool, hint: &str| {
+            let profile = discover("agent_profile", "hermes-desktop").unwrap();
+            let caps = discover("agent_capabilities", "hermes-desktop").unwrap();
+            assert_eq!(
+                profile["structuredContent"]["wakeNextStep"],
+                caps["structuredContent"]["wakeNextStep"]
+            );
+            for result in [profile, caps] {
+                let data = &result["structuredContent"];
+                assert_eq!(data["passivePost"], post);
+                assert_eq!(data["reportWake"], can_wake);
+                let actions = data["actions"].as_array().unwrap();
+                assert_eq!(actions.contains(&json!("agent_post")), post);
+                assert_eq!(actions.contains(&json!("agent_post_and_wake")), can_wake);
+                let step = data["wakeNextStep"].as_str().unwrap();
+                assert!(step.contains(hint), "{step}");
+                assert!(step.contains("Never fall back to agent_post"));
+                assert!(result["content"][0]["text"].as_str().unwrap().contains(hint));
+            }
+        };
+        let acp = discover("agent_profile", "hermes").unwrap();
+        assert!(acp["structuredContent"].get("reportWake").is_none());
+        assert!(acp["structuredContent"].get("wakeNextStep").is_none());
 
         // Passive post stays available with posts only; wake is denied by default.
-        let caps = capabilities("hermes-desktop");
-        assert_eq!(caps["structuredContent"]["passivePost"], true);
-        assert_eq!(caps["structuredContent"]["reportWake"], false);
-        assert!(
-            caps["structuredContent"]["wakeNextStep"]
-                .as_str()
-                .unwrap()
-                .contains("run and stop tasks")
-        );
-        assert!(
-            !caps["structuredContent"]["actions"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("agent_post_and_wake"))
-        );
+        check_discovery(true, false, "run and stop tasks");
         assert_eq!(
             call(
                 "agent_post_and_wake",
@@ -2405,12 +2432,15 @@ mod tests {
             Err(Error::Agent(a::Error::Denied))
         );
         assert!(wake_calls.lock().unwrap().is_empty());
+        assert!(post_calls.lock().unwrap().is_empty());
         let passive = call("agent_post", "hermes-desktop", "r-passive", "hi").unwrap();
-        assert!(
-            passive["content"]
-                .to_string()
-                .contains("run and stop tasks")
-        );
+        let hint = passive["content"][1]["text"].as_str().unwrap();
+        assert!(hint.contains("run and stop tasks"));
+        assert!(hint.contains("No Hermes turn started"));
+        assert!(hint.contains("Do not repost"));
+        assert!(hint.contains("reply_to_app"));
+        assert!(hint.contains("original request_id"));
+        assert!(!hint.contains("followup_key"));
         assert_eq!(
             passive["structuredContent"],
             json!({"sessionId": "s1", "status": "stored", "turnStarted": false})
@@ -2425,21 +2455,23 @@ mod tests {
         );
         assert!(wake_calls.lock().unwrap().is_empty());
 
+        wake.store(false, Ordering::SeqCst);
+        check_discovery(true, false, "Dot can wake Hermes for reports");
+        assert_eq!(
+            call("agent_post_and_wake", "hermes-desktop", "r-disabled", "hi"),
+            Err(Error::Agent(a::Error::Denied))
+        );
+        wake.store(true, Ordering::SeqCst);
+        chats.store(false, Ordering::SeqCst);
+        for name in ["agent_profile", "agent_capabilities"] {
+            assert_eq!(discover(name, "hermes-desktop"), Err(Error::Denied));
+        }
+        chats.store(true, Ordering::SeqCst);
+
         // Wake confirms admission, not completion.
-        let caps = capabilities("hermes-desktop");
-        assert_eq!(caps["structuredContent"]["reportWake"], true);
-        assert!(
-            caps["structuredContent"]["wakeNextStep"]
-                .as_str()
-                .unwrap()
-                .contains("agent_post_and_wake")
-        );
-        assert!(
-            caps["structuredContent"]["actions"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("agent_post_and_wake"))
-        );
+        check_discovery(true, true, "agent_post_and_wake instead of agent_post");
+        assert!(wake_calls.lock().unwrap().is_empty());
+        assert_eq!(post_calls.lock().unwrap().len(), 1);
         let woke = call("agent_post_and_wake", "hermes-desktop", "r-wake", "hi").unwrap();
         assert_eq!(
             woke["structuredContent"],
@@ -2450,6 +2482,7 @@ mod tests {
 
         // Turning off posts or prompts, or revoking, denies without delivery.
         posts.store(false, Ordering::SeqCst);
+        check_discovery(false, false, "Dot can post reports to these chats");
         assert_eq!(
             call("agent_post_and_wake", "hermes-desktop", "r-posts-off", "hi"),
             Err(Error::Agent(a::Error::Denied))
@@ -2501,7 +2534,8 @@ mod tests {
             }]
         });
         let flag = |v| Some(Arc::new(AtomicBool::new(v)));
-        let allowed = |prompts, wake| {
+        let allowed = |prompts: Option<Arc<AtomicBool>>, wake: Option<Arc<AtomicBool>>| {
+            let missing = prompts.is_none() || wake.is_none();
             let host = cloud
                 .attach(
                     policy.to_string().as_bytes(),
@@ -2514,6 +2548,19 @@ mod tests {
                 .unwrap();
             let p = &host.routes.profiles["hermes-desktop"];
             assert!(p.allows("agent_post"));
+            if missing {
+                let result = action(
+                    &cloud,
+                    "access",
+                    &json!({"name":"agent_profile","arguments":{"profile":"hermes-desktop"}}),
+                )
+                .unwrap();
+                let data = &result["structuredContent"];
+                assert_eq!(data["reportWake"], false);
+                let hint = data["wakeNextStep"].as_str().unwrap();
+                assert!(hint.contains("not configured"));
+                assert!(!hint.contains("Settings"));
+            }
             p.allows("agent_post_and_wake")
         };
         assert!(!allowed(flag(true), None));
@@ -2669,7 +2716,11 @@ mod tests {
         };
 
         // A passive post claim blocks wake, and a wake claim blocks passive post.
-        assert!(call(&cloud, "agent_post", "shared-post").is_ok());
+        let stored = call(&cloud, "agent_post", "shared-post").unwrap();
+        let hint = stored["content"][1]["text"].as_str().unwrap();
+        assert!(hint.contains("Do not repost"));
+        assert!(hint.contains("new owner-requested"));
+        assert!(hint.contains("agent_post_and_wake instead of agent_post"));
         assert_eq!(
             call(&cloud, "agent_post_and_wake", "shared-post"),
             Err(Error::Agent(a::Error::Duplicate))
