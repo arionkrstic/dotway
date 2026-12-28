@@ -103,6 +103,22 @@ impl Profile {
         }
         Ok(())
     }
+    fn wake_guidance(&self) -> &'static str {
+        if self.allows("agent_post_and_wake") {
+            "For a new owner-requested turn use agent_post_and_wake instead of agent_post. Never repeat a stored report."
+        } else if !self.allows("agent_post") {
+            "Check visible chat and report permissions in Settings > Session access."
+        } else if !self
+            .prompts
+            .as_ref()
+            .is_some_and(|v| v.load(Ordering::SeqCst))
+        {
+            "Wake needs Dot can run and stop tasks in Settings, then Dot can wake Hermes for reports in Session access."
+        } else {
+            "Wake requires Dot can wake Hermes for reports in Settings > Session access."
+        }
+    }
+
     fn allows(&self, name: &str) -> bool {
         let p = self.policy.agent;
         let tasks = self
@@ -546,7 +562,7 @@ const ACTIONS: [(&str, &str, &[&str]); 14] = [
     ),
     (
         "agent_post",
-        "Post a labeled external report to an exact existing hermes-desktop chat without starting a turn. Use a unique request_id. Never resend an uncertain post.",
+        "Passive storage only. For a reply or correction use reply_to_app on the original request, even after completion. For an owner-requested turn check agent_capabilities.reportWake and use agent_post_and_wake instead. Use a unique request_id. Never resend an uncertain post.",
         &["session", "request_id", "text"],
     ),
     (
@@ -1224,7 +1240,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             .collect();
         if name == "agent_capabilities" {
             json!({"profile":id,"protocol":"hermes-desktop","actions":actions,"readOnly":!p.allows("agent_post"),
-                "passivePost":p.allows("agent_post"),"reportWake":p.allows("agent_post_and_wake"),"sessionList":p.allows("agent_list"),"sessionLoad":p.allows("agent_read"),"workspaceHistory":workspace_history})
+                "passivePost":p.allows("agent_post"),"reportWake":p.allows("agent_post_and_wake"),"wakeNextStep":p.wake_guidance(),"sessionList":p.allows("agent_list"),"sessionLoad":p.allows("agent_read"),"workspaceHistory":workspace_history})
         } else {
             json!({"profile":id,"actions":actions,"workspaceHistory":workspace_history,"approvedSessionCount":(p.policy.agent.list && !workspace_history).then_some(sessions.len())})
         }
@@ -1515,6 +1531,13 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
                 .collect::<Vec<_>>()
         );
         content.extend(output_files.iter().map(Attachment::mcp));
+    }
+    if name == "agent_post" {
+        let hint = format!(
+            "Stored only. Do not repost. For a prior request, use reply_to_app with its original request_id and a fresh followup_key after an answer. {}",
+            p.wake_guidance()
+        );
+        content.push(json!({"type":"text","text":hint}));
     }
     content.insert(0, json!({"type":"text","text":data.to_string()}));
     Ok(json!({"content":content,"structuredContent":data,"isError":false}))
@@ -2361,6 +2384,12 @@ mod tests {
         assert_eq!(caps["structuredContent"]["passivePost"], true);
         assert_eq!(caps["structuredContent"]["reportWake"], false);
         assert!(
+            caps["structuredContent"]["wakeNextStep"]
+                .as_str()
+                .unwrap()
+                .contains("run and stop tasks")
+        );
+        assert!(
             !caps["structuredContent"]["actions"]
                 .as_array()
                 .unwrap()
@@ -2377,6 +2406,11 @@ mod tests {
         );
         assert!(wake_calls.lock().unwrap().is_empty());
         let passive = call("agent_post", "hermes-desktop", "r-passive", "hi").unwrap();
+        assert!(
+            passive["content"]
+                .to_string()
+                .contains("run and stop tasks")
+        );
         assert_eq!(
             passive["structuredContent"],
             json!({"sessionId": "s1", "status": "stored", "turnStarted": false})
@@ -2394,6 +2428,12 @@ mod tests {
         // Wake confirms admission, not completion.
         let caps = capabilities("hermes-desktop");
         assert_eq!(caps["structuredContent"]["reportWake"], true);
+        assert!(
+            caps["structuredContent"]["wakeNextStep"]
+                .as_str()
+                .unwrap()
+                .contains("agent_post_and_wake")
+        );
         assert!(
             caps["structuredContent"]["actions"]
                 .as_array()

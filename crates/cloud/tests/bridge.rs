@@ -252,8 +252,26 @@ async fn round_trip() {
     assert_eq!(f.0.lock().unwrap().len(), 3);
     assert!(c.receive(&scope()).unwrap().is_none());
     assert!(c.authorized().unwrap());
+    // Completion survives a restart without closing the thread.
+    let follow = json!({"name":"reply_to_app","arguments":{"request_id":id,"text":"unblocked","followup_key":"f1"}});
+    let update = json!({"name":"report_progress","arguments":{"request_id":id,"text":"resuming","idempotency_key":"p2"}});
+    for msg in [&update, &follow, &follow, &reply, &update] {
+        assert_eq!(
+            rpc(&c, &t, "tools/call", msg.clone()).await["result"]["isError"],
+            false
+        );
+    }
+    let mut clash = follow.clone();
+    clash["arguments"]["text"] = json!("changed");
+    assert!(rpc(&c, &t, "tools/call", clash).await["error"].is_object());
+    assert!(c.receive(&other).unwrap().is_none());
+    assert_eq!(c.receive(&scope()).unwrap().unwrap().text, "resuming");
+    assert_eq!(c.receive(&scope()).unwrap().unwrap().text, "unblocked");
+    assert!(c.receive(&scope()).unwrap().is_none());
+    assert_eq!(f.0.lock().unwrap().len(), 3);
     let late = send(&c, "late").unwrap();
     c.close_session(&scope()).unwrap();
+    assert!(rpc(&c, &t, "tools/call", follow).await["error"].is_object());
     let stale =
         json!({"name":"reply_to_app","arguments":{"request_id":late.request_id,"text":"late"}});
     assert!(rpc(&c, &t, "tools/call", stale).await["error"].is_object());

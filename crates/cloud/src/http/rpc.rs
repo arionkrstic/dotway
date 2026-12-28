@@ -8,10 +8,11 @@ fn catalog() -> Value {
     for (name, description, props, required) in [
         (
             "reply_to_app",
-            "Send one final reply. With sharing enabled, attach inline files, return originals by zero-based index, or pass uploaded_files staged via upload_app_file (mutually exclusive). Keep each HTTP request under 128 KiB.",
+            "Answer the original request_id. For blockers use report_progress. Even after a final answer, send text corrections or further results here with a fresh followup_key per update (reuse on retry). Never ask for a resend or post into another chat to continue. With sharing enabled, attach inline files, return originals by zero-based index, or pass uploaded_files staged via upload_app_file (mutually exclusive). Keep each HTTP request under 128 KiB.",
             json!({
                 "request_id": string,
                 "text": string,
+                "followup_key": {"type":"string","minLength":1,"maxLength":128,"description":"Only for a new text reply after the first answer."},
                 "files": Attachment::schema(),
                 "return_files": {"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"type":"integer","minimum":0,"maximum":3}},
                 "uploaded_files": {"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":255},"description":"Names of completed files staged with upload_app_file for this request."}
@@ -43,7 +44,7 @@ fn catalog() -> Value {
         ),
         (
             "report_progress",
-            "Send non-final progress with a stable key per update.",
+            "Send progress or a temporary blocker on the original request_id, even after an answer. Use a stable key per update. Continue on this request; no resend needed.",
             json!({"request_id":string,"text":string,"idempotency_key":string}),
             vec!["request_id", "text", "idempotency_key"],
         ),
@@ -79,6 +80,7 @@ impl Ledger {
                 &[
                     "request_id",
                     "text",
+                    "followup_key",
                     "files",
                     "return_files",
                     "uploaded_files",
@@ -109,7 +111,17 @@ impl Ledger {
             }
         }
         let text = field(a, "text", 65536)?;
-        let key = if kind == Kind::Final {
+        let followup = kind == Kind::Final && a.get("followup_key").is_some();
+        let key = if followup {
+            if !files.is_empty()
+                || ["files", "return_files", "uploaded_files"]
+                    .iter()
+                    .any(|k| a.get(k).is_some())
+            {
+                return Err(Error::Invalid);
+            }
+            field(a, "followup_key", 128)?
+        } else if kind == Kind::Final {
             ""
         } else {
             field(a, "idempotency_key", 128)?
@@ -155,7 +167,8 @@ impl Ledger {
                 && i.message.request_id == request_id
                 && i.message.channel == channel
         }) {
-            let same_files = kind != Kind::Final
+            let same_files = followup
+                || kind != Kind::Final
                 || entry
                     .as_ref()
                     .and_then(|e| e.exchange.as_ref())
@@ -167,13 +180,14 @@ impl Ledger {
             };
         }
         if let Some(e) = entry {
-            if e.receipt.status == Status::Complete {
+            // Completion settles the first answer, not the lifetime of its thread.
+            if kind == Kind::Final && followup != (e.receipt.status == Status::Complete) {
                 return Err(Error::Conflict);
             }
             if !files.is_empty() {
                 e.exchange.as_mut().ok_or(Error::Denied)?.reply = files;
             }
-            e.receipt.status = if kind == Kind::Final {
+            e.receipt.status = if kind == Kind::Final || e.receipt.status == Status::Complete {
                 Status::Complete
             } else {
                 Status::Admitted
@@ -322,7 +336,7 @@ impl Cloud {
                 } else if name == "upload_app_file" {
                     "The request is closed or this upload conflicts with earlier metadata or chunk bytes. Use identical parameters on retry."
                 } else {
-                    "The request is closed or the update conflicts with an earlier one. Check request_id. Do not retry closed requests or change the original payload on retry."
+                    "Check request_id and reuse identical payloads for retries. For a new text reply after an answer, use reply_to_app with the same request_id and a fresh followup_key. Explicitly closed sessions cannot receive replies."
                 },
             ),
             Err(Error::Conflict) => fail(-32000, "Request closed or idempotency conflict"),

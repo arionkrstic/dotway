@@ -440,18 +440,23 @@ impl a::Dot for Local {
                     .filter(|e| e.session == session && e.receipt.status == Status::Complete)
                 {
                     // Only completed pairs, never progress events, pushes or other sessions.
-                    let answer = l
-                        .inbox
-                        .iter()
-                        .find(|i| {
-                            i.message.kind == Kind::Final
-                                && i.message.request_id.as_ref() == Some(&e.receipt.request_id)
-                        })
-                        .ok_or(Error::Invalid)?;
-                    remaining = remaining
-                        .checked_sub(e.text.len() + answer.message.text.len())
-                        .ok_or(Error::Invalid)?;
-                    turns.push((e.text.clone(), answer.message.text.clone()));
+                    remaining = remaining.checked_sub(e.text.len()).ok_or(Error::Invalid)?;
+                    let mut answer = String::new();
+                    for i in l.inbox.iter().filter(|i| {
+                        i.message.kind == Kind::Final
+                            && i.message.request_id.as_ref() == Some(&e.receipt.request_id)
+                    }) {
+                        let separator = if answer.is_empty() { "" } else { "\n\n" };
+                        remaining = remaining
+                            .checked_sub(separator.len() + i.message.text.len())
+                            .ok_or(Error::Invalid)?;
+                        answer.push_str(separator);
+                        answer.push_str(&i.message.text);
+                    }
+                    if answer.is_empty() {
+                        return Err(Error::Invalid);
+                    }
+                    turns.push((e.text.clone(), answer));
                 }
                 Ok(turns)
             })

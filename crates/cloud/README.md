@@ -19,6 +19,16 @@ From the workspace root with dependencies cached, use `cargo test --offline -p d
 
 The plugin's authenticated HTTP `/mcp` handles events, `report_progress`,
 `reply_to_app`, independent `send_to_app` pushes and gated `agent_*` calls.
+
+Use `report_progress` for temporary blockers. An answer settles the initial wait,
+not the request thread. To continue after an answer, call `reply_to_app` with the
+same `request_id`, new `text` and a unique `followup_key` (1–128 bytes). Reuse
+that key and text for an identical retry. Follow-ups are text only. Read
+`bridge_receipt` with the original local key or reload the ACP session for later
+answers. Explicit session closure, revocation and file limits still apply.
+For a separate owner-requested turn, check `agent_capabilities` on `hermes-desktop`
+before posting. `agent_post` is passive; use `agent_post_and_wake` only when
+authorized, never as a retry.
 It does **not** serve local `message_dot` or `bridge_*` tools. Those use a
 profile-bound MCP ticket, not an OAuth token. Never forward IPC or ACP ports.
 

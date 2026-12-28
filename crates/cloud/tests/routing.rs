@@ -1075,11 +1075,17 @@ async fn run() {
         }
         assert_eq!(c.health().unwrap().stage, 4);
         assert_eq!(c.health().unwrap().completed, if mcp { 1 } else { 2 });
+        for _ in 0..2 {
+            let args = json!({"request_id": id, "text":"follow-up", "followup_key":"extra"});
+            let result = call("reply_to_app", args).await;
+            assert!(result["result"].is_object(), "{result}");
+        }
         if mcp {
             write(4, "tools/call", msg);
             assert!(read()["error"].is_object());
             write(5, "tools/call", tool("bridge_history", json!({"limit":10})));
-            assert!(read().to_string().contains("Complete"));
+            let history = read().to_string();
+            assert!(history.contains("Complete") && history.contains("follow-up"), "{history}");
             host.pause(true).unwrap();
             write(
                 6,
@@ -1211,7 +1217,7 @@ async fn run() {
     );
     for (i, role, text) in [
         (2, "user_message_chunk", "hi"),
-        (3, "agent_message_chunk", "from Dot"),
+        (3, "agent_message_chunk", "from Dot\n\nfollow-up"),
     ] {
         assert_eq!(frames[i]["method"], "session/update");
         assert_eq!(frames[i]["params"]["sessionId"], acp_id);
