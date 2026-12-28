@@ -51,36 +51,12 @@ pub(crate) fn select(
         .as_object()
         .ok_or_else(|| "GitHub release JSON must be an object".to_owned())?;
 
-    let draft = obj
-        .get("draft")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| "release missing boolean draft field".to_owned())?;
-    let prerelease = obj
-        .get("prerelease")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| "release missing boolean prerelease field".to_owned())?;
-    if draft || prerelease {
+    let Some(tag) = stable_tag(obj, repo)? else {
         return Ok(None);
-    }
-
-    let tag = obj
-        .get("tag_name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "release missing string tag_name".to_owned())?;
+    };
     let Some(version) = parse_release_tag(tag)? else {
         return Ok(None);
     };
-
-    if let Some(html_url_value) = obj.get("html_url") {
-        let html_url = html_url_value
-            .as_str()
-            .ok_or_else(|| "release html_url must be a string".to_owned())?;
-        let expected_html_url = format!("https://github.com/{repo}/releases/tag/{tag}");
-        if html_url != expected_html_url {
-            return Err("release html_url does not match repository and tag".to_owned());
-        }
-    }
-
     if version.cmp_precedence(&current_version) != Ordering::Greater {
         return Ok(None);
     }
@@ -140,6 +116,55 @@ pub(crate) fn select(
     }
 }
 
+// A 404 from /latest alone cannot distinguish a missing repository from a
+// prerelease-only feed. Never use the list to choose an installer.
+pub(super) fn confirm_no_stable(json: &[u8], repo: &str) -> Result<(), String> {
+    let releases: Vec<Map<String, Value>> =
+        serde_json::from_slice(json).map_err(|_| "invalid release list".to_owned())?;
+    for release in &releases {
+        if stable_tag(release, repo)?.is_some() {
+            return Err("release list contradicts latest".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn stable_tag<'a>(obj: &'a Map<String, Value>, repo: &str) -> Result<Option<&'a str>, String> {
+    let draft = obj
+        .get("draft")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "release missing boolean draft field".to_owned())?;
+    let prerelease = obj
+        .get("prerelease")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "release missing boolean prerelease field".to_owned())?;
+    let tag = obj
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "release missing string tag_name".to_owned())?;
+    if tag.trim().is_empty() || tag.chars().any(char::is_control) {
+        return Err("invalid release tag".to_owned());
+    }
+    let assets = obj
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "release missing assets array".to_owned())?;
+    if assets.iter().any(|asset| !asset.is_object()) {
+        return Err("release asset entry must be an object".to_owned());
+    }
+    if let Some(html_url_value) = obj.get("html_url") {
+        let html_url = html_url_value
+            .as_str()
+            .ok_or_else(|| "release html_url must be a string".to_owned())?;
+        let expected_html_url = format!("https://github.com/{repo}/releases/tag/{tag}");
+        if html_url != expected_html_url {
+            return Err("release html_url does not match repository and tag".to_owned());
+        }
+    }
+
+    Ok((!draft && !prerelease).then_some(tag))
+}
+
 fn validate_repo(repo: &str) -> Result<(), String> {
     let (owner, name) = repo
         .split_once('/')
@@ -167,12 +192,22 @@ fn parse_current_version(current: &str) -> Result<Version, String> {
     Version::parse(current).map_err(|_| "invalid current version".to_owned())
 }
 
-/// Returns `Ok(Some(version))` for canonical stable `vX.Y.Z`, `Ok(None)` for valid
+/// Returns `Ok(Some(version))` for canonical stable `vX.Y` or `vX.Y.Z`, `Ok(None)` for valid
 /// semver prereleases, and `Err(_)` for malformed or unsafe tags.
 fn parse_release_tag(tag: &str) -> Result<Option<Version>, String> {
     let stripped = tag
         .strip_prefix('v')
         .ok_or_else(|| "release tag must start with 'v'".to_owned())?;
+    // Keep the literal tag for GitHub URLs; the signer uses full semver.
+    let expanded;
+    let stripped = if stripped.matches('.').count() == 1
+        && stripped.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        expanded = format!("{stripped}.0");
+        expanded.as_str()
+    } else {
+        stripped
+    };
     let version =
         Version::parse(stripped).map_err(|_| "release tag is not valid semver".to_owned())?;
     if !version.pre.is_empty() {
@@ -315,6 +350,36 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn short_windows_tag_uses_full_signed_version_but_original_download_path() {
+        let name = "DotWay-Windows-AMD64-Setup.exe";
+        let body = release_json(
+            "v0.2",
+            false,
+            false,
+            Value::Array(pair(REPO, "v0.2", name, 42, 128)),
+        );
+        let check = |body: &[u8], current: &str| select(body, REPO, current, "windows", "x86_64");
+        let offer = check(&body, "0.1.0").unwrap().unwrap();
+        assert_eq!(offer.version, "0.2.0");
+        assert_eq!(offer.url, dl_url(REPO, "v0.2", name));
+        assert_eq!(check(&body, "0.2.0").unwrap(), None);
+        let wrong = release_json(
+            "v0.2",
+            false,
+            false,
+            Value::Array(pair(REPO, "v0.2.0", name, 42, 128)),
+        );
+        assert!(check(&wrong, "0.1.0").is_err());
+        let preview = release_json(
+            "v0.2",
+            false,
+            true,
+            Value::Array(pair(REPO, "v0.2", name, 42, 128)),
+        );
+        assert_eq!(check(&preview, "0.1.0").unwrap(), None);
     }
 
     #[test]
@@ -716,7 +781,9 @@ mod tests {
         for bad_tag in [
             "0.2.0",
             "V0.2.0",
-            "v0.2",
+            "v0",
+            "v0.02",
+            "v0.2+meta",
             "v01.2.3",
             "v0.2.0+meta",
             "v0.2.0\n",

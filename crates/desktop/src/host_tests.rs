@@ -168,7 +168,9 @@ fn permissions_are_independent_and_revoke_on_subscription_loss() {
     assert!(x.io.allowed);
     assert!(!x.allowed);
     x.step(Action::Permission(true));
+    assert!(x.io.lease_chats && x.io.lease_prompts);
     x.step(Action::Permission(false));
+    assert!(x.io.lease_chats && x.io.lease_prompts);
     assert!(x.io.allowed);
     assert!(x.prompts);
     x.io.sub = false;
@@ -207,6 +209,13 @@ fn same_subscription_renewal_recovers_only_approved_directions() {
 const CB: &str = "https://chatgpt.com/connector/oauth/a";
 #[derive(Default)]
 struct Fake {
+    preferences: Option<Preferences>,
+    policy: Option<&'static str>,
+    fail: bool,
+    lease_chats: bool,
+    lease_prompts: bool,
+    no_reader: bool,
+    ambiguous: bool,
     binding_changed: bool,
     active: bool,
     auth: bool,
@@ -217,11 +226,37 @@ struct Fake {
     armed: bool,
 }
 impl Backend for Fake {
-    fn renewal_binding(&self) -> Option<String> {
-        Some(self.binding_changed.to_string())
+    fn preferences(&self) -> Option<&Preferences> {
+        // Like Live, stop releases the opened identity, not the durable record.
+        self.preferences.as_ref().filter(|_| self.active)
     }
-    fn prompts_available(&self) -> bool {
-        true
+    fn save_preferences(&mut self, value: Option<Preferences>) -> Result<(), Fault> {
+        self.preferences = value;
+        Ok(())
+    }
+    fn consent_key(&self) -> Option<String> {
+        self.policy.map(String::from)
+    }
+    fn set_chats(&mut self, on: bool) {
+        self.lease_chats = self.allowed && on;
+    }
+    fn set_prompts(&mut self, on: bool) {
+        self.lease_prompts = self.allowed && on;
+    }
+    fn reset(&mut self) -> Result<(), Fault> {
+        Ok(())
+    }
+    fn renewal_binding(&self) -> Result<Option<String>, Fault> {
+        if self.fail {
+            return Err(STORAGE);
+        }
+        Ok((!self.ambiguous).then(|| self.binding_changed.to_string()))
+    }
+    fn chats_available(&self) -> Result<bool, Fault> {
+        Ok(!self.no_reader)
+    }
+    fn prompts_available(&self) -> Result<bool, Fault> {
+        Ok(true)
     }
     fn enable(&mut self, _: Route, _: Option<String>) -> Result<Registration, Fault> {
         Ok(Registration {
@@ -250,14 +285,158 @@ impl Backend for Fake {
         Ok((self.auth, self.sub))
     }
     fn permission(&mut self, on: bool) -> Result<(), Fault> {
+        // Model a backend that replaces its lease on every access change.
+        self.lease_chats = false;
+        self.lease_prompts = false;
         self.allowed = on;
         Ok(())
     }
     fn stop(&mut self) {
         self.armed = false;
         self.active = false;
-        self.allowed = false
+        self.allowed = false;
+        self.lease_chats = false;
+        self.lease_prompts = false;
     }
+}
+
+fn enable_saved() -> Action {
+    Action::Enable {
+        route: Route::Custom,
+        origin: None,
+    }
+}
+
+fn approved() -> Host<Fake> {
+    let mut h = Host::new(Fake {
+        saved: true,
+        auth: true,
+        sub: true,
+        policy: Some("policy-a"),
+        ..Default::default()
+    });
+    h.step(enable_saved());
+    h.step(Action::Permission(true));
+    h.step(Action::Dot(true));
+    h
+}
+
+#[test]
+fn restart_is_offline_and_installs_optional_consent_on_the_new_lease() {
+    for (chats, prompts) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut h = approved();
+        h.step(Action::HermesChats(chats));
+        h.step(Action::HermesPrompts(prompts));
+        h.step(Action::Quit);
+        let mut h = Host::new(h.io);
+        assert!(!h.io.active && !h.io.allowed);
+        assert!(matches!(h.step(enable_saved()), ViewState::AgentsActive));
+        assert!(h.dot && h.allowed);
+        assert_eq!((h.io.lease_chats, h.io.lease_prompts), (chats, prompts));
+    }
+}
+
+#[test]
+fn missing_history_reader_does_not_block_approved_prompts() {
+    let mut h = approved();
+    h.step(Action::HermesChats(true));
+    h.step(Action::HermesPrompts(true));
+    h.step(Action::Quit);
+    h.io.no_reader = true;
+    h.step(enable_saved());
+    assert!(h.dot && h.io.lease_prompts && !h.io.lease_chats);
+}
+
+#[test]
+fn transient_lookup_error_stops_but_does_not_forget() {
+    let mut h = approved();
+    h.step(Action::Permission(false));
+    h.step(Action::HermesPrompts(true));
+    h.io.fail = true;
+    assert!(matches!(
+        h.step(Action::CheckSubscription),
+        ViewState::Problem(_)
+    ));
+    assert!(!h.io.allowed && !h.io.active);
+    h.io.fail = false;
+    h.step(Action::Retry);
+    h.step(enable_saved());
+    assert!(h.dot && !h.allowed && h.io.lease_prompts && !h.io.lease_chats);
+}
+
+#[test]
+fn revocation_and_scope_changes_forget_even_if_the_old_scope_returns() {
+    for action in [Action::Retry, Action::StartOver, Action::Reset] {
+        let mut h = approved();
+        h.step(action);
+        h.step(enable_saved());
+        assert!(!h.io.allowed && h.io.preferences.is_none());
+    }
+    for change in 0..6 {
+        let mut h = approved();
+        h.step(Action::Quit);
+        match change {
+            0 => h.io.auth = false,
+            1 => h.io.binding_changed = true,
+            2 => h.io.policy = Some("policy-b"),
+            3 => h.io.policy = None,
+            4 => h.io.ambiguous = true,
+            _ => h.io.preferences.as_mut().unwrap().scope.id = "another".into(),
+        }
+        h.step(enable_saved());
+        assert!(!h.io.allowed && h.io.preferences.is_none());
+        h.step(Action::Quit);
+        h.io.auth = true;
+        h.io.binding_changed = false;
+        h.io.ambiguous = false;
+        h.io.policy = Some("policy-a");
+        h.step(enable_saved());
+        assert!(!h.io.allowed);
+    }
+}
+
+#[test]
+fn opt_out_survives_a_failed_poll_without_erasing_other_choices() {
+    let mut h = approved();
+    h.step(Action::HermesChats(true));
+    h.step(Action::HermesPrompts(true));
+    h.io.fail = true;
+    h.step(Action::HermesChats(false));
+    h.io.fail = false;
+    h.step(enable_saved());
+    assert!(h.allowed && h.dot && h.io.lease_prompts && !h.io.lease_chats);
+}
+
+#[test]
+fn renewal_gap_on_enable_waits_for_the_same_subscription() {
+    for changed in [false, true] {
+        let mut h = approved();
+        h.step(Action::HermesChats(true));
+        h.step(Action::Quit);
+        h.io.sub = false;
+        h.step(enable_saved());
+        h.step(Action::CheckSubscription);
+        assert!(!h.io.allowed && !h.io.lease_chats);
+        h.io.binding_changed = changed;
+        h.io.sub = true;
+        h.step(Action::CheckSubscription);
+        assert_eq!(h.io.allowed, !changed);
+        assert_eq!(h.io.lease_chats, !changed);
+        assert!(!h.io.lease_prompts);
+    }
+}
+
+#[test]
+fn live_policy_change_revokes_and_unkeyed_grants_are_session_only() {
+    let mut h = approved();
+    h.io.policy = None;
+    h.step(Action::CheckSubscription);
+    assert!(!h.io.allowed && h.io.preferences.is_none());
+    h.step(Action::Dot(true));
+    assert!(h.dot);
+    h.step(Action::Quit);
+    h.step(enable_saved());
+    assert!(!h.dot);
 }
 
 #[test]

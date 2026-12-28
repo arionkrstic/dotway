@@ -2,6 +2,7 @@
 //! never implies that a route, OAuth grant or subscription exists.
 #![forbid(unsafe_code)]
 
+mod catalog;
 mod clipboard;
 mod host;
 pub use host::{Agents, Lease, Service};
@@ -31,6 +32,10 @@ pub enum Route {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Action {
+    WatchSetup {
+        profile: &'static str,
+        request: String,
+    },
     Finish,
     Reset,
     Dot(bool),

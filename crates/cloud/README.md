@@ -103,7 +103,9 @@ a channel and either `dot.create` or both `dot.load` and `dot.history` are requi
 On Desktop, an existing `agents.json` replaces the built-ins by default.
 To keep both, set `"owner": "desktop"` and `"include_defaults": true` in the
 same object as `profiles`. Use distinct IDs (not `local`, `hermes`,
-`hermes-prompts` or `hermes-desktop`). Add-on ACP profiles can allow launch,
+`hermes-prompts`, `hermes-desktop` or the `client-` messaging IDs). An explicit
+profile such as `opencode` takes priority over both automatically detected
+profiles for that adapter. Add-on ACP profiles can allow launch,
 list, load, history and create, not send or cancel. The existing profile pins
 and permission switches still apply. Only trust installed adapters you chose.
 

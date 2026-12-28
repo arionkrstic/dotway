@@ -65,11 +65,17 @@ Dot can report progress before sending one final reply to the original request. 
 
 Use `bridge_search` to find text in the last 100 bridge records for this session. `bridge_history` and `bridge_receipt` also return structured results.
 
+### Connect another agent
+
+Turn on **Local agents can access Dot** in Settings. Choose **+ Connect another agent**, pick the app, then **Copy setup prompt** and paste it into that agent. Approve the server there. Keep the chat open until it receives Dot’s reply. Repeat in another app without disconnecting the first. A previous successful test doesn’t mean the app is still online. Each app type uses its own messaging profile; two instances of the same type share that profile. `mcp-local` still works.
+
+To let Dot use sessions in the other direction, review **Session access**. The switches apply to all approved agents within their allowed workspaces. History, replay and task support depend on the adapter. See [supported adapters](crates/desktop/README.md#supported-adapters).
+
 ### Dot → Hermes
 
-This direction is optional. The previous example doesn't require it. With the Hermes gateway running and the Hermes ACP launcher installed, open **Settings** after subscribing. Turn on **Dot can read and create ACP chats** only if you're comfortable sharing the sessions described below. Agent actions also require the `agents:act` OAuth permission.
+This direction is optional. The previous example doesn't require it. With the Hermes gateway running and the Hermes ACP launcher installed, open **Settings** after subscribing. Turn on **Dot can read and create sessions** only if you're comfortable sharing the sessions described below. Agent actions also require the `agents:act` OAuth permission.
 
-For **Hermes app chats**, also turn on **Dot can read default Hermes chats**. This separate, read-only permission allows `hermes-desktop` to read visible top-level Desktop and web GUI chats across workspaces in the default profile. It uses the installed Hermes environment's read-only persistence API. It excludes other profiles, CLI and ACP sessions, archived or hidden chats and delegated children. The switch requires a compatible Hermes virtual environment and resets when agent access stops.
+For **Hermes app chats**, also turn on **Session access → Read visible chats in the default profile**. This separate, read-only permission allows `hermes-desktop` to read visible top-level Desktop and web GUI chats across workspaces in the default profile. It uses the installed Hermes environment's read-only persistence API. It excludes other profiles, CLI and ACP sessions, archived or hidden chats and delegated children. This requires a compatible Hermes virtual environment.
 
 For `hermes-desktop` or [another configured ACP agent](crates/cloud/README.md), ask Dot to list sessions with `agent_list`, read one with `agent_read`, or search with `agent_search` (literal text) or `agent_semantic_search` (local word associations). Follow `nextPage` with `page` for longer lists and reads. Supply `session` to narrow either search. Otherwise search checks up to 32 authorized sessions, subject to time and size limits. Check `truncated` before treating a miss as conclusive. Semantic ranking uses up to 512 passages, needs related words in the corpus and uses no external embedding service. ACP results depend on the peer's listing and replay support.
 
@@ -87,7 +93,7 @@ Use `agent_session` with an exact ID to check a title without loading messages.
 
 ### Run a task in Hermes
 
-**Let Dot run or stop new Hermes tasks** is a separate switch, off by default. Turn it on only if you trust Dot to use Hermes tools with your local permissions. The `hermes-prompts` profile accepts prompts only for sessions created through that profile. It cannot take over an existing workspace chat. Turning it off blocks new calls but doesn’t recall work already sent.
+**Dot can run and stop tasks** is a separate switch, off by default. This applies to every enabled task profile, including custom ones. Enable it only if you trust Dot with those agents’ local tools. The `hermes-prompts` profile accepts prompts only for sessions created through that profile. It cannot take over an existing workspace chat. Turning it off blocks new calls but doesn’t recall work already sent.
 
 Try this in Dot after enabling both switches:
 
@@ -98,9 +104,9 @@ To stop a pending turn, use `agent_cancel` with the same profile, session and se
 ## Manage access
 
 - **Settings → Local agents can access Dot** controls local client access. **Block agents** stops the local listeners during setup.
-- **Dot can read and create ACP chats** or **Dot can access local agents** controls the opposite direction. A tool appearing in ChatGPT is not proof of permission. The profile, action, workspace and session must be allowed.
+- **Dot can read and create sessions** controls the opposite direction. A tool appearing in ChatGPT is not proof of permission. The profile, action, workspace and session must be allowed.
 - **Disconnect** or **Exit Dot Way** from the tray stops new work. Already accepted work can finish. Closing the window normally hides it when a tray is available. Disconnecting does not revoke stored OAuth grants.
-- After relaunch, turn on **Bridge connection** and grant local access again. **Settings → Connection details → Reset connection** starts a new identity and ledger. It doesn't securely erase old encrypted files or remove the plugin in ChatGPT.
+- When you reconnect after a restart, Dot Way restores your choices only for the same identity, subscription and agent configuration. Disconnecting or resetting clears them. **Settings → Connection details → Reset connection** starts a new identity and ledger. It doesn't securely erase old encrypted files or remove the plugin in ChatGPT.
 
 ## Troubleshooting
 
@@ -164,7 +170,7 @@ cargo build --workspace --release
 cargo test --workspace
 ```
 
-The workspace builds the desktop app and `dotway-stdio` together. The desktop enables the relay feature by default. Use **Settings → Check for updates** to look for a newer installer. After you choose **Open installer**, Dot Way verifies its signature and opens it. Complete setup on Windows, replace the app in Applications on macOS, or install the Debian package on Linux. Quit Dot Way from the tray if prompted. On portable Linux, choose **Open archive** and extract the contents into a new folder.
+The workspace builds the desktop app and `dotway-stdio` together. The desktop enables the relay feature by default. Use **Settings → Check for updates** to look for a newer stable installer. Prereleases are not offered. If Windows still starts an older copy, turn on **Start Dot Way at login** in the installed copy. After you choose **Open installer**, Dot Way verifies its signature and opens it. Complete setup on Windows, replace the app in Applications on macOS, or install the Debian package on Linux. Quit Dot Way from the tray if prompted. On portable Linux, choose **Open archive** and extract the contents into a new folder.
 
 ### Publishing native updates
 

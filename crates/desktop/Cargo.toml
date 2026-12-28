@@ -41,5 +41,6 @@ arboard = { version = "3", default-features = false, features = ["wayland-data-c
 keyring = {version="3",features=["sync-secret-service","crypto-rust"]}
 
 [target.'cfg(windows)'.dependencies]
+winreg = "0.55"
 clipboard-win = "5"
 keyring = {version="3",features=["windows-native"]}

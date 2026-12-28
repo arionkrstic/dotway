@@ -325,7 +325,7 @@ impl Style {
         }
         if s.model.route == Route::Custom {
             let address = self.input(
-                "HTTPS address for 127.0.0.1:39481",
+                "Public HTTPS address",
                 text_input(&s.address, type_::BODY)
                     .key("origin")
                     .on_edit(|s: &mut Desktop| &mut s.address)
@@ -351,7 +351,7 @@ impl Style {
         let action = match s.model.route {
             #[cfg(feature = "relay")]
             Route::Relay => {
-                body = body.child(self.info("Connect any AI agent to ChatGPT Dots."));
+                body = body.child(self.info("Connect your local agents to Dot in ChatGPT."));
                 if s.legacy_relay {
                     body=body.child(self.info("The relay address changed. Start pairing, then create a new ChatGPT plugin with the new address, Client ID and Client secret."));
                 }
@@ -418,7 +418,9 @@ impl Style {
                         .child(check())
                         .child(self.link("fix", label, url, false));
                 }
-                body=body.child(self.info("Tailscale is ready. Start Funnel to create a public plugin address. Dot Way will verify it and show what to enter in ChatGPT."));
+                body = body.child(self.info(
+                    "Tailscale is ready. Start Funnel to verify your public plugin address.",
+                ));
                 "Start Tailscale Funnel"
             }
             Route::Cloudflare => {
@@ -429,7 +431,7 @@ impl Style {
                 "Start Cloudflare Tunnel"
             }
             Route::Custom => {
-                body=body.child(self.info("Forward all paths on your public HTTPS domain to http://127.0.0.1:39481. Enter the domain above without a path."));
+                body=body.child(self.info("Forward all paths to http://127.0.0.1:39481. Enter your public domain without a path."));
                 "Verify HTTPS address"
             }
         };
@@ -712,16 +714,16 @@ impl Style {
         let instructions = col()
             .gap(12.)
             .key("delivery-test")
-            .child(self.heading("Try it with your agent"))
+            .child(self.heading("Connect your agent"))
             .child(
                 self.info(if s.health.failed {
-                    "The test failed. Check your local client and send the prompt again."
+                    "The request was rejected. Check the agent’s connection and try again."
                 } else {
-                    "Paste this prompt into a chat with your agent. We’ll check that Dot’s reply gets back to you."
+                    "Paste the prompt into your agent’s chat. Approve Dot Way there and keep the chat open while we check for Dot’s reply."
                 })
                 .min_h(38.),
             )
-            .child(self.button("copy-agent", "Copy prompt", true, true, |s| s.copy_agent()))
+            .child(self.button("copy-agent", "Copy setup prompt", true, true, |s| s.copy_agent()))
             .child(self.info(s.notice).min_h(19.));
         col().gap(12.).child(instructions).child(stages)
     }
@@ -809,11 +811,14 @@ impl Style {
                 let mut body = col()
                     .gap(16.)
                     .child(self.heading("Couldn’t connect"))
-                    .child(self.info(if message.starts_with("The public address still hasn’t appeared after ") {
-                        "The public address hasn’t appeared. Check Tailscale’s service status or choose Cloudflare Tunnel."
-                    } else {
-                        message
-                    }));
+                    .child(self.info(
+                        if message.starts_with("The public address still hasn’t appeared after ")
+                        {
+                            "Check that Tailscale is connected or try Cloudflare Tunnel."
+                        } else {
+                            message
+                        },
+                    ));
                 if s.model.route == Route::Tailscale {
                     body = body.child(self.guide(false)).child(self.button(
                         "switch-cloud",
@@ -845,14 +850,14 @@ impl Style {
                 return col()
                     .gap(16.)
                     .child(self.heading("Finishing sign-in…"))
-                    .child(self.info("We’ll show you the next step as soon as ChatGPT confirms."));
+                    .child(self.info("Waiting for ChatGPT to confirm access."));
             }
             Pairing => {
                 let mut body = col().gap(16.)
                     .child(self.heading("Connect Dot Way in ChatGPT"))
                     .child(self.info("Back in ChatGPT, click Create as a plugin. On the next card, click Continue to Dot Way, then Connect."))
                     .child(self.plugins())
-                    .child(self.info(s.sign_in.unwrap_or("Waiting for ChatGPT… You’ll approve the connection here.")));
+                    .child(self.info(s.sign_in.unwrap_or("Waiting for ChatGPT. You’ll approve access here.")));
                 if !s.notice.is_empty() {
                     body = body.child(self.info(s.notice));
                 }
@@ -860,8 +865,8 @@ impl Style {
             }
             AwaitSubscription => {
                 let body = col().gap(16.)
-                    .child(self.heading("Subscribe to events"))
-                    .child(self.info("Paste this prompt into your chat with Dot so Dot can receive messages from your agents."))
+                    .child(self.heading("Let Dot receive messages"))
+                    .child(self.info("Paste this prompt into your chat with Dot to turn on messages from local agents."))
                     .child(self.button("copy-subscription", "Copy prompt", true, true, |s| {
                         s.copy_subscription()
                     }))
@@ -876,7 +881,7 @@ impl Style {
                     .child(self.heading("Dot is ready!"));
                 if matches!(s.state, Subscribed) {
                     body = body
-                        .child(self.info("Your agents will be able to message Dot and read their past conversations with Dot. You’ll decide separately whether Dot can control them."))
+                        .child(self.info("Local agents can message Dot and read their own Dot Way history. You choose separately whether Dot can access sessions or run tasks."))
                         .child(self.button("next", "Allow local agents", true, true, |s| {
                             s.send(Action::Permission(true))
                         }));
@@ -1071,7 +1076,7 @@ pub(crate) fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
                     .gap(14.)
                     .radius(10.)
                     .fill(t.card)
-                    .child(style.heading("Are you sure you want to start over?"))
+                    .child(style.heading("Start over?"))
                     .child(style.info(
                         "Pairing will stop. Your saved credentials will stay on this device.",
                     ))

@@ -1,48 +1,12 @@
 use super::*;
+#[cfg(any(windows, test))]
+mod login;
+
 #[cfg(windows)]
 pub(crate) fn startup(change: Option<bool>) -> Option<bool> {
-    use std::os::windows::process::CommandExt;
-    let exe = std::env::current_exe().ok()?;
-    let value = format!("\"{}\"", exe.to_str()?);
-    let run = |verb: &str, extra: &[&str]| {
-        std::process::Command::new(r"C:\Windows\System32\reg.exe")
-            .creation_flags(0x08000000)
-            .args([
-                verb,
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "Dot Way",
-            ])
-            .args(extra)
-            .output()
-            .ok()
-    };
-    let query = || {
-        let out = run("query", &[])?;
-        if !out.status.success() {
-            return Some(false);
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .any(|l| l.trim_end().ends_with(&value))
-            .then_some(true)
-    };
-    let old = query()?;
-    if let Some(on) = change
-        && on != old
-    {
-        let result = if on {
-            run("add", &["/t", "REG_SZ", "/d", &value, "/f"])
-        } else {
-            run("delete", &["/f"])
-        }?;
-        if !result.status.success() {
-            return None;
-        }
-        return query();
-    }
-    Some(old)
+    login::startup(change.map_or(login::Request::Inspect, login::Request::Set))
 }
+
 #[cfg(not(windows))]
 pub(crate) fn startup(change: Option<bool>) -> Option<bool> {
     let exe = std::env::current_exe().ok()?;
@@ -116,6 +80,13 @@ fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     }
     b.create(dir)
 }
+fn remember_login(marker: &std::path::Path) -> bool {
+    match std::fs::File::create_new(marker) {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::AlreadyExists && marker.is_file(),
+    }
+}
+
 fn first_login(
     marker: &std::path::Path,
     mut apply: impl FnMut(Option<bool>) -> Option<bool>,
@@ -126,17 +97,31 @@ fn first_login(
     let Some(dir) = marker.parent() else {
         return false;
     };
-    if private_dir(dir).is_err() || std::fs::File::create_new(marker).is_err() {
+    if private_dir(dir).is_err() {
         return apply(None) == Some(true);
     }
-    apply(Some(true)) == Some(true)
+    if apply(Some(true)) != Some(true) {
+        return false;
+    }
+    // Return the verified Run state even if the marker needs a retry.
+    remember_login(marker);
+    true
 }
 pub(crate) fn initial_login() -> bool {
     if rune::is_headless() {
         return true;
     }
+    #[cfg(windows)]
+    let apply = |change| {
+        login::startup(match change {
+            Some(true) => login::Request::Initialize,
+            _ => login::Request::Inspect,
+        })
+    };
+    #[cfg(not(windows))]
+    let apply = startup;
     dirs::data_local_dir()
-        .is_some_and(|dir| first_login(&dir.join("DotBridge/login-initialized"), startup))
+        .is_some_and(|dir| first_login(&dir.join("DotBridge/login-initialized"), apply))
 }
 fn tray_policy(path: &std::path::Path, change: Option<bool>) -> std::io::Result<bool> {
     use std::fs;
@@ -174,6 +159,7 @@ impl Desktop {
     }
 
     pub(crate) fn open_settings(&mut self) {
+        self.setup_test = None;
         self.settings_page = SettingsPage::Main;
         self.confirm_reset = false;
         self.settings = true;
@@ -190,16 +176,26 @@ impl Desktop {
     fn set_startup(&mut self, on: bool) {
         if !rune::is_headless() && startup(Some(on)) == Some(on) {
             self.startup = on;
-            self.notice = "";
-        } else {
-            self.notice = "Couldn’t update login settings.";
+            // A manual choice may follow a failed first-run attempt.
+            if dirs::data_local_dir().is_some_and(|dir| {
+                let dir = dir.join("DotBridge");
+                private_dir(&dir).is_ok() && remember_login(&dir.join("login-initialized"))
+            }) {
+                self.notice = "";
+                return;
+            }
         }
+        self.notice = "Couldn’t update login settings.";
     }
     pub(crate) fn settings_back(&mut self) {
-        if self.settings_page == SettingsPage::Main {
-            self.close_settings();
-        } else {
-            self.open_settings();
+        match self.settings_page {
+            SettingsPage::Main => self.close_settings(),
+            SettingsPage::Client(_) => {
+                self.setup_test = None;
+                self.settings_page = SettingsPage::Add;
+                self.notice = "";
+            }
+            _ => self.open_settings(),
         }
     }
     pub(crate) fn close_settings(&mut self) {
@@ -211,7 +207,12 @@ impl Desktop {
         self.send(Action::Permission(on));
     }
     fn set_dot(&mut self, on: bool) {
-        self.send(Action::Dot(on));
+        if on {
+            self.notice = "";
+            self.settings_page = SettingsPage::Scope;
+        } else {
+            self.send(Action::Dot(false));
+        }
     }
     fn set_connected(&mut self, on: bool) {
         if on {
@@ -231,6 +232,7 @@ impl Desktop {
         self.send(Action::StartOver);
     }
 }
+use crate::catalog::Agent;
 use rune::{Cursor, El, TextStyle, col, el, row, text, tok::type_};
 
 use crate::update::{
@@ -376,6 +378,9 @@ pub(crate) enum SettingsPage {
     #[default]
     Main,
     Connection,
+    Add,
+    Client(Agent),
+    Scope,
 }
 
 impl crate::view::Style {
@@ -392,7 +397,7 @@ impl crate::view::Style {
             .padding(3.)
             .radius(10.)
             .motion(self.spring)
-            .fill(if on { t.text } else { t.control_off })
+            .fill(if on { t.text } else { t.text_secondary })
             .child(
                 el().size(if on { 14. } else { 0. }, 14.)
                     .motion(self.spring),
@@ -450,9 +455,13 @@ impl crate::view::Style {
             })
             .child(text(label).font(type_::BODY).color(t.text).grow(1.))
             .child(
-                text("→")
-                    .font(TextStyle::new(18., 500.))
-                    .color(t.text_secondary),
+                text(if page == SettingsPage::Add {
+                    "+"
+                } else {
+                    "→"
+                })
+                .font(TextStyle::new(18., 500.))
+                .color(t.text_secondary),
             )
     }
     pub(super) fn settings(&self, s: &Desktop) -> El {
@@ -460,6 +469,9 @@ impl crate::view::Style {
         let title = match s.settings_page {
             SettingsPage::Main => "Settings",
             SettingsPage::Connection => "Connection details",
+            SettingsPage::Add => "Connect another agent",
+            SettingsPage::Scope => "Session access",
+            SettingsPage::Client(agent) => agent.name(),
         };
         let mut header = row().center_y().child(
             text(title)
@@ -485,7 +497,163 @@ impl crate::view::Style {
         match s.settings_page {
             SettingsPage::Main => panel.child(self.preferences(s)),
             SettingsPage::Connection => panel.child(self.connection_details(s)),
+            SettingsPage::Add => panel.child(self.choose_agent(s)),
+            SettingsPage::Client(agent) => panel.child(self.connect_agent(s, agent)),
+            SettingsPage::Scope => panel.child(self.session_scope(s)),
         }
+    }
+    fn choose_agent(&self, s: &Desktop) -> El {
+        if !s.health.local || s.health.adapters.is_none() {
+            return self.info("Go back and allow local agents to access Dot first.");
+        }
+        let mut panel = col().gap(18.);
+        for tested in [false, true] {
+            let mut group = col().radius(10.).fill(self.t.card);
+            let mut any = false;
+            for agent in Agent::ALL {
+                if (s.health.tested & agent.bit() != 0) == tested {
+                    any = true;
+                    group = group.child(self.settings_link(
+                        agent.client(),
+                        agent.name(),
+                        SettingsPage::Client(agent),
+                    ));
+                }
+            }
+            if any {
+                panel = if tested {
+                    panel.child(
+                        col()
+                            .gap(9.)
+                            .child(
+                                text("Previously tested")
+                                    .font(type_::TITLE)
+                                    .color(self.t.text),
+                            )
+                            .child(group),
+                    )
+                } else {
+                    panel.child(group)
+                };
+            }
+        }
+        panel
+    }
+    fn connect_agent(&self, s: &Desktop, agent: Agent) -> El {
+        let h = s.health;
+        if !h.local || !h.subscribed || h.adapters.is_none() {
+            return self.info("Go back and allow local agents to access Dot first.");
+        }
+        let mut panel = col().gap(16.);
+        let probe = s.setup_test.filter(|test| test.agent == agent);
+        if probe.is_some() && probe == h.confirmed {
+            return panel
+                .child(row().center().child(self.checkmark(60.)))
+                .child(self.heading("Connection successful!"))
+                .child(self.info("Your agent received Dot’s reply."))
+                .child(
+                    self.button("finish-agent", "Finish", true, true, Desktop::open_settings)
+                        .h(48.),
+                );
+        }
+        panel = panel
+            .child(self.info(agent.setup()))
+            .child(
+                self.button(
+                    "copy-setup",
+                    if probe.is_some() {
+                        "Copy a new prompt"
+                    } else {
+                        "Copy setup prompt"
+                    },
+                    true,
+                    true,
+                    move |s| s.copy_setup(agent),
+                )
+                .h(48.),
+            )
+            .child(
+                self.info(if probe.is_some() {
+                    "Prompt copied. Waiting for delivery to this agent…"
+                } else {
+                    "We’ll check that this agent receives Dot’s reply."
+                })
+                .min_h(40.),
+            );
+        if h.adapters.is_some_and(|mask| mask & agent.bit() != 0) {
+            panel.child(self.info(if h.dot {
+                "Dot can also use this agent’s approved sessions."
+            } else {
+                "You can allow session access separately in Settings."
+            }))
+        } else {
+            panel.child(self.info(agent.adapter_hint()))
+        }
+    }
+    fn session_scope(&self, s: &Desktop) -> El {
+        let h = s.health;
+        if !h.inbound || !h.agent_grant || !h.subscribed {
+            return self.info("Reconnect in ChatGPT and approve agent access first.");
+        }
+        let mut panel = col().gap(16.);
+        let names = Agent::ALL
+            .into_iter()
+            .filter(|app| h.adapters.is_some_and(|m| m & app.bit() != 0))
+            .map(Agent::name)
+            .collect::<Vec<_>>();
+        if !names.is_empty() {
+            let apps = names.join(", ");
+            let scope = if h.dot {
+                format!(
+                    "Dot can read and create sessions in your home folder with these agents: {apps}."
+                )
+            } else {
+                format!(
+                    "Allow Dot to read and create sessions in your home folder with these agents: {apps}?"
+                )
+            };
+            panel = panel.child(self.info(&scope));
+        }
+        if names.is_empty() || h.custom {
+            panel = panel.child(
+                self.info("Your custom profiles limit Dot to their approved actions and folders."),
+            );
+        }
+        if !h.dot {
+            return panel
+                .child(self.info("Running tasks requires separate permission."))
+                .child(
+                    self.button("allow-sessions", "Allow session access", true, true, |s| {
+                        s.open_settings();
+                        s.send(Action::Dot(true));
+                    })
+                    .h(48.),
+                );
+        }
+        if h.has_reader {
+            panel = panel.child(
+                col()
+                    .gap(9.)
+                    .child(text("Hermes Desktop").font(type_::TITLE).color(self.t.text))
+                    .child(
+                        col()
+                            .radius(10.)
+                            .fill(self.t.card)
+                            .child(self.settings_switch(
+                                "desktop-chats",
+                                "Read visible chats in the default profile",
+                                h.chats,
+                                |s, on| s.send(Action::HermesChats(on)),
+                            )),
+                    ),
+            );
+        }
+        if h.tasks_available && !h.custom {
+            panel = panel.child(
+                self.info("If you allow tasks, Dot can use local tools in new task sessions."),
+            );
+        }
+        panel
     }
     fn preferences(&self, s: &Desktop) -> El {
         let t = self.t;
@@ -522,30 +690,32 @@ impl crate::view::Style {
             } else if h.inbound {
                 controls = controls.child(self.settings_switch(
                     "dot",
-                    if h.hermes {
-                        "Dot can read and create ACP chats"
-                    } else {
-                        "Dot can access local agents"
-                    },
+                    "Dot can read and create sessions",
                     h.dot,
                     Desktop::set_dot,
                 ));
-                if h.hermes && h.dot {
-                    if h.has_reader {
-                        controls = controls.child(self.settings_switch(
-                            "hermes-chats",
-                            "Dot can read default Hermes chats",
-                            h.chats,
-                            |s, on| s.send(Action::HermesChats(on)),
-                        ));
-                    }
+                if h.tasks_available && h.dot {
                     controls = controls.child(self.settings_switch(
-                        "hermes-prompts",
-                        "Let Dot run or stop new Hermes tasks",
+                        "tasks",
+                        "Dot can run and stop tasks",
                         h.prompts,
                         |s, on| s.send(Action::HermesPrompts(on)),
                     ));
                 }
+                if h.dot {
+                    controls = controls.child(self.settings_link(
+                        "scope",
+                        "Session access",
+                        SettingsPage::Scope,
+                    ));
+                }
+            }
+            if h.local && h.adapters.is_some() {
+                controls = controls.child(self.settings_link(
+                    "add-agent",
+                    "Connect another agent",
+                    SettingsPage::Add,
+                ));
             }
             panel = panel.child(
                 col()
@@ -767,6 +937,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_default_can_retry_without_overriding_later_opt_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("initialized");
+        for failure in [None, Some(false)] {
+            assert!(!first_login(&marker, |_| {
+                assert!(!marker.exists());
+                failure
+            }));
+            assert!(!marker.exists());
+        }
+        assert!(first_login(&marker, |change| {
+            assert!(!marker.exists());
+            assert_eq!(change, Some(true));
+            Some(true)
+        }));
+        assert!(marker.exists());
+        assert!(!first_login(&marker, |change| {
+            assert_eq!(change, None);
+            Some(false)
+        }));
+    }
+
+    #[test]
     fn startup_defaults_on_once() {
         assert!(linux_login("/bin/a b%u").unwrap().contains("b%%u"));
         assert!(linux_login("a\nb").is_none());
@@ -843,7 +1036,8 @@ mod tests {
             subscribed: true,
             local: true,
             inbound: true,
-            hermes: true,
+            adapters: Some(Agent::Muse.bit()),
+            tasks_available: true,
             has_reader: true,
             dot: true,
             agent_grant: true,
@@ -861,8 +1055,9 @@ mod tests {
                 "details",
                 "local",
                 "dot",
-                "hermes-chats",
-                "hermes-prompts",
+                "scope",
+                "add-agent",
+                "tasks",
                 "startup",
                 "close-tray",
                 "app-version",

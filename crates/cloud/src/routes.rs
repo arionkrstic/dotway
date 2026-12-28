@@ -58,6 +58,7 @@ struct Active {
 struct Profile {
     subscription: Option<String>,
     gate: Arc<dyn Fn() -> bool + Send + Sync>,
+    prompts: Option<Arc<AtomicBool>>,
     native: bool,
     desktop: bool,
     policy: Policy,
@@ -102,14 +103,27 @@ impl Profile {
     }
     fn allows(&self, name: &str) -> bool {
         let p = self.policy.agent;
+        let tasks = self
+            .prompts
+            .as_ref()
+            .is_none_or(|flag| flag.load(Ordering::SeqCst));
+        // Generated task adapters have no independent session scope. Keep
+        // their entire surface private until task access is enabled.
+        let task_only = p.send
+            && self.policy.id.ends_with("-prompts")
+            && self.policy.sessions.is_empty()
+            && self.policy.workspace_history != Some(true);
         p.launch
+            && (tasks || !task_only)
             && match name {
                 "agent_list" | "agent_find" | "agent_session" => p.list,
-                "agent_profile" | "agent_capabilities" => p.list || p.history || p.create || p.send,
+                "agent_profile" | "agent_capabilities" => {
+                    p.list || (p.load && p.history) || p.create || (tasks && p.send)
+                }
                 "agent_read" | "agent_search" | "agent_semantic_search" => p.load && p.history,
                 "agent_new" => p.create,
-                "agent_send" => p.send,
-                "agent_cancel" => p.cancel && p.send,
+                "agent_send" => tasks && p.send,
+                "agent_cancel" => tasks && p.cancel && p.send,
                 _ => false,
             }
     }
@@ -161,13 +175,16 @@ impl Cloud {
             config.include_defaults,
         ))
     }
-    /// Attach one trusted owner-supplied absolute config file. Never accept a path from MCP.
+    pub fn local_access_enabled(&self) -> bool {
+        self.0.local_access.load(Ordering::Acquire)
+    }
     pub fn set_local_access(&self, on: bool) {
         self.0.local_access.store(on, Ordering::SeqCst);
     }
     pub fn set_dot_access(&self, allow: bool) {
         self.0.dot_access.store(allow, Ordering::SeqCst);
     }
+    /// Attach one trusted owner-supplied absolute config file. Never accept a path from MCP.
     pub fn routes(&self, path: &Path) -> Result<Host> {
         if !path.is_absolute() {
             return Err(Error::Invalid);
@@ -187,7 +204,7 @@ impl Cloud {
     ) -> Result<Host> {
         self.attach(policy, true, gate, None, None)
     }
-    /// Only for the generated desktop policy. Custom policies use desktop_routes.
+    /// Apply task consent without enabling a native history reader.
     pub fn desktop_routes_with_prompts(
         &self,
         policy: &[u8],
@@ -203,7 +220,25 @@ impl Cloud {
         prompts: Arc<AtomicBool>,
         chats: Arc<AtomicBool>,
     ) -> Result<Host> {
-        self.attach(policy, true, gate, Some(prompts), Some(chats))
+        self.desktop_routes_with_permissions(policy, gate, prompts, chats, true)
+    }
+    /// Use for both generated and custom desktop policies. Only a trusted
+    /// generated native reader should set native_hermes; ACP IDs are not proof.
+    pub fn desktop_routes_with_permissions(
+        &self,
+        policy: &[u8],
+        gate: Arc<dyn Fn() -> bool + Send + Sync>,
+        prompts: Arc<AtomicBool>,
+        chats: Arc<AtomicBool>,
+        native_hermes: bool,
+    ) -> Result<Host> {
+        self.attach(
+            policy,
+            true,
+            gate,
+            Some(prompts),
+            native_hermes.then_some(chats),
+        )
     }
     fn attach(
         &self,
@@ -259,22 +294,19 @@ impl Cloud {
             {
                 return Err(Error::Denied);
             }
-            let profile_gate: Arc<dyn Fn() -> bool + Send + Sync> = if let Some(consent) =
-                chat_consent
-                    .clone()
-                    .filter(|_| native)
-                    .or_else(|| prompt_consent.clone().filter(|_| id == "hermes-prompts"))
-            {
-                let base = gate.clone();
-                Arc::new(move || base() && consent.load(Ordering::SeqCst))
-            } else {
-                gate.clone()
-            };
+            let profile_gate: Arc<dyn Fn() -> bool + Send + Sync> =
+                if let Some(consent) = chat_consent.clone().filter(|_| native) {
+                    let base = gate.clone();
+                    Arc::new(move || base() && consent.load(Ordering::SeqCst))
+                } else {
+                    gate.clone()
+                };
             profiles.insert(
                 id,
                 Arc::new(Profile {
                     subscription: subscription.clone(),
                     gate: profile_gate,
+                    prompts: prompt_consent.clone(),
                     native,
                     desktop,
                     policy,
@@ -351,6 +383,13 @@ impl a::Ledger for Claims {
         self.cloud
             .update(|l| {
                 p.check(l)?;
+                // ACP clients can outlive consent. Check again at the durable
+                // prompt claim, without applying inbound gates to local egress.
+                if k.direction == a::Direction::ToAgent
+                    && (!self.cloud.0.dot_access.load(Ordering::SeqCst) || !p.allows("agent_send"))
+                {
+                    return Err(Error::Denied);
+                }
                 if !l.routing.claims.insert(key) {
                     return Err(Error::Conflict);
                 }
@@ -368,7 +407,7 @@ impl a::Ledger for Claims {
 const ACTIONS: [(&str, &str, &[&str]); 11] = [
     (
         "agent_capabilities",
-        "Start an approved ACP adapter to check negotiated actions, or describe the native Hermes Desktop reader. Does not create a session or send a prompt.",
+        "Check negotiated actions for an approved ACP adapter or native reader. Does not create a session or send a prompt.",
         &[],
     ),
     (
@@ -388,7 +427,7 @@ const ACTIONS: [(&str, &str, &[&str]); 11] = [
     ),
     (
         "agent_list",
-        "List approved ACP sessions with IDs, titles and dates. Use hermes-desktop for default Hermes app chats and hermes for ACP.",
+        "List approved sessions with IDs, titles and dates. Choose an enabled profile from agent_profiles.",
         &[],
     ),
     (
@@ -426,7 +465,7 @@ pub(super) fn catalog(result: &mut Value) -> Result<()> {
     // Discovery can be cached before subscription. Schemas do not grant access.
     let tools = result["tools"].as_array_mut().ok_or(Error::Invalid)?;
     let schemes = json!([{"type":"oauth2","scopes":["agents:act"]}]);
-    tools.push(json!({"name":"agent_profiles","description":"Check agent access before looking up current work. Use hermesDesktop for ordinary Hermes app chats. If unavailable, report nextStep; missing access does not mean empty history.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"securitySchemes":schemes,"_meta":{"securitySchemes":schemes}}));
+    tools.push(json!({"name":"agent_profiles","description":"Check agent access before looking up current work. Use agent_profile to check allowed actions. If unavailable, report nextStep; missing access does not mean empty history.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"securitySchemes":schemes,"_meta":{"securitySchemes":schemes}}));
     for (name, description, fields) in ACTIONS {
         let mut props = json!({"profile":{"type":"string","description":"Use an enabled ID from agent_profiles. Check agent_profile for allowed actions."}});
         if is_search(name) || matches!(name, "agent_list" | "agent_find" | "agent_read") {
@@ -470,7 +509,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             let (status,next)=if waiting {
                 ("awaiting_subscription","Wait for Dot to renew the connection. Do not report an empty history.")
             } else if !enabled {
-                ("access_off","In Dot Way Settings, turn on ‘Dot can read and create ACP chats’. For Hermes Desktop, also turn on ‘Dot can read default Hermes chats’.")
+                ("access_off","In Dot Way Settings, turn on ‘Dot can read and create sessions’.")
             } else if routes.is_none() {
                 ("disconnected","Check the connection in Dot Way Settings.")
             } else if ledger.routing.paused {
@@ -485,7 +524,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
                 let desktop=profiles.into_iter().find(|p|p.native);
                 let (state,hint)=match desktop {
                     Some(p) if p.check(ledger).is_ok() && p.allows("agent_list") => ("ready","Use hermes-desktop for default Hermes Desktop chats, not the ACP catalog."),
-                    Some(p) if !ledger.routing.revoked.contains(&p.policy.id) && !(p.gate)() => ("permission_off","In Dot Way Settings, turn on ‘Dot can read default Hermes chats’."),
+                    Some(p) if !ledger.routing.revoked.contains(&p.policy.id) && !(p.gate)() => ("permission_off","In Dot Way Settings, open Session access and turn on ‘Read visible chats in the default profile’."),
                     Some(_) => ("unavailable","Check the current connection and profile permissions."),
                     None => ("not_configured","The Desktop history reader is not configured. ACP history is separate."),
                 };
@@ -542,11 +581,12 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
         return Err(Error::Agent(a::Error::Denied));
     }
     let check = |l: &Ledger| {
-        if !c.0.dot_access.load(Ordering::SeqCst) {
+        l.access(token, "agents:act")?;
+        p.check(l)?;
+        if !c.0.dot_access.load(Ordering::SeqCst) || !p.allows(name) {
             return Err(Error::Denied);
         }
-        l.access(token, "agents:act")?;
-        p.check(l)
+        Ok(())
     };
     let sessions = c.update(|l| {
         check(l)?;
@@ -605,6 +645,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             .as_ref()
             .filter(|a| a.session == session && a.request == request)
             .ok_or(Error::Conflict)?;
+        c.update(|l| check(l))?;
         turn.cancel.store(true, Ordering::Release);
         json!({"cancellationRequested":true})
     } else {
@@ -636,6 +677,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
                 permissions: p.policy.agent,
                 loadable: sessions.clone(),
             };
+            c.update(|l| check(l))?;
             *slot = Some(
                 a::Client::spawn_owned(
                     approved,

@@ -12,6 +12,8 @@ use std::{
 };
 mod live;
 mod local;
+mod preferences;
+use preferences::{Preferences, Scope};
 mod route;
 use live::Live;
 pub(crate) use route::Prep;
@@ -34,17 +36,26 @@ struct Registration {
     callback: Option<String>,
 }
 trait Backend {
-    fn renewal_binding(&self) -> Option<String> {
+    fn renewal_binding(&self) -> Result<Option<String>, Fault> {
+        Ok(None)
+    }
+    fn consent_key(&self) -> Option<String> {
         None
     }
-    fn suspend(&mut self) -> Result<(), Fault> {
-        self.access(false, false)
+    fn preferences(&self) -> Option<&Preferences> {
+        None
     }
-    fn chats_available(&self) -> bool {
+    fn save_preferences(&mut self, _value: Option<Preferences>) -> Result<(), Fault> {
+        Ok(())
+    }
+    fn suspend(&mut self) -> Result<(), Fault> {
+        self.permission(false)
+    }
+    fn chats_available(&self) -> Result<bool, Fault> {
         self.prompts_available()
     }
-    fn prompts_available(&self) -> bool {
-        false
+    fn prompts_available(&self) -> Result<bool, Fault> {
+        Ok(false)
     }
     fn set_chats(&mut self, _on: bool) {}
     fn set_prompts(&mut self, _on: bool) {}
@@ -53,7 +64,7 @@ trait Backend {
     fn start(&mut self, callback: &str) -> Result<(), Fault>;
     fn status(&mut self) -> Result<(bool, bool), Fault>;
     fn permission(&mut self, on: bool) -> Result<(), Fault>;
-    fn access(&mut self, local: bool, dot: bool) -> Result<(), Fault> {
+    fn access(&mut self, local: bool, dot: bool, _scope: &Scope) -> Result<(), Fault> {
         self.permission(local || dot)
     }
     fn finish(&mut self) -> Result<(), Fault> {
@@ -76,7 +87,7 @@ trait Backend {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Choices {
     local: bool,
     dot: bool,
@@ -85,7 +96,7 @@ struct Choices {
 }
 
 struct Host<B> {
-    binding: Option<String>,
+    scope: Option<Scope>,
     suspended: Option<Choices>,
     io: B,
     registration: Option<Registration>,
@@ -102,7 +113,7 @@ impl<B: Backend> Host<B> {
         Self {
             io,
             registration: None,
-            binding: None,
+            scope: None,
             suspended: None,
             allowed: false,
             dot: false,
@@ -115,7 +126,7 @@ impl<B: Backend> Host<B> {
     }
     fn stop(&mut self) {
         self.io.stop();
-        self.binding = None;
+        self.scope = None;
         self.suspended = None;
         self.registration = None;
         self.allowed = false;
@@ -135,11 +146,15 @@ impl<B: Backend> Host<B> {
         use ViewState::*;
         match a.clone() {
             Action::Reset => {
+                self.forget()?;
                 self.io.reset()?;
                 self.stop();
                 return Ok(Setup);
             }
             Action::Quit | Action::Retry | Action::StartOver => {
+                if a != Action::Quit {
+                    self.forget()?;
+                }
                 self.restart = a == Action::StartOver;
                 self.stop();
                 return Ok(Setup);
@@ -197,6 +212,7 @@ impl<B: Backend> Host<B> {
             }
             _ => {}
         }
+        self.persist_revocation(&a)?;
         self.io.health()?;
         let Some(reg) = &self.registration else {
             return Ok(Setup);
@@ -212,88 +228,8 @@ impl<B: Backend> Host<B> {
             });
         }
         let (authorized, sub) = self.io.status()?;
-        // A short renewal gap is not an opt-out. Never transfer a grant to
-        // another subscription, through sign-out, or across an explicit change.
-        let active = self.allowed || self.dot;
-        let binding = if active
-            || self.suspended.is_some()
-            || matches!(a, Action::Permission(true) | Action::Dot(true))
-        {
-            self.io.renewal_binding()
-        } else {
-            None
-        };
-        let same =
-            authorized && binding.is_some() && self.binding == binding && self.io.available();
-        let passive = matches!(a, Action::CheckSubscription);
-        let mut wanted = Choices {
-            local: self.allowed,
-            dot: self.dot,
-            chats: self.chats,
-            prompts: self.prompts,
-        };
-        if self.suspended.is_some() && (!same || !passive) {
-            self.suspended = None;
-            self.binding = None;
-            self.io.access(false, false)?;
-        }
-        if same && passive && !sub && active {
-            self.suspended = Some(wanted);
-        }
-        if same
-            && passive
-            && sub
-            && let Some(saved) = self.suspended.take()
-        {
-            wanted = saved;
-        }
-        if active && self.binding.is_some() && !same {
-            wanted = Choices::default();
-        }
-        let allowed = authorized
-            && sub
-            && self.io.available()
-            && match a {
-                Action::Permission(on) => on,
-                _ => wanted.local,
-            };
-        let dot = authorized
-            && sub
-            && self.io.available()
-            && match a {
-                Action::Dot(on) => on,
-                _ => wanted.dot,
-            };
-        let chats = dot
-            && self.io.chats_available()
-            && match a {
-                Action::HermesChats(on) => on,
-                _ => wanted.chats,
-            };
-        if chats != self.chats {
-            self.io.set_chats(chats);
-            self.chats = chats;
-        }
-        let prompts = dot
-            && self.io.prompts_available()
-            && match a {
-                Action::HermesPrompts(on) => on,
-                _ => wanted.prompts,
-            };
-        if prompts != self.prompts {
-            self.io.set_prompts(prompts);
-            self.prompts = prompts;
-        }
-        if allowed != self.allowed || dot != self.dot {
-            if self.suspended.is_some() {
-                self.io.suspend()?;
-            } else {
-                self.io.access(allowed, dot)?;
-                self.binding = if allowed || dot { binding } else { None };
-            }
-            self.dot = dot;
-            self.allowed = allowed;
-        }
+        self.apply_access(&a, authorized, sub)?;
+        let allowed = self.allowed;
         if !authorized {
             if matches!(a, Action::Reconnect) {
                 self.io.arm();
@@ -325,6 +261,20 @@ impl<B: Backend> Host<B> {
 /// Parent integration. Start only pre-approved local bindings; stop must join and
 /// invalidate every session. Called serially on the host worker, never on Rune.
 pub trait Agents: Send + 'static {
+    fn desktop_agents(&self) -> Option<u16> {
+        None
+    }
+    fn custom_profiles(&self) -> bool {
+        false
+    }
+    fn task_support(&self) -> bool {
+        self.hermes_default()
+    }
+    /// Stable, non-secret fingerprint of the effective agent policy and bindings.
+    /// Return None when unavailable: explicit grants remain session-only.
+    fn consent_key(&self) -> Option<String> {
+        None
+    }
     fn has_reader(&self) -> bool {
         false
     }
@@ -472,6 +422,7 @@ impl Bridge for Service {
         let secret = self.secret.clone();
         self.worker = Some(thread::spawn(move || {
             let mut h = Host::new(Live::new(ui.clone(), agents, secret));
+            let mut probe = None;
             let mut last = None;
             #[cfg(feature = "relay")]
             if !rune::is_headless()
@@ -500,8 +451,15 @@ impl Bridge for Service {
                     Err(_) if h.registration.is_none() => continue,
                     Err(_) => (Action::CheckSubscription, h.io.cancel.clone(), true),
                 };
-                if cancel.load(SeqCst) {
-                    h.stop();
+                // A queued disconnect/reset must still revoke durable consent even
+                // if a second teardown has already cancelled its token.
+                if cancel.load(SeqCst)
+                    && !matches!(action, Action::Retry | Action::StartOver | Action::Reset)
+                {
+                    continue;
+                }
+                if let Action::WatchSetup { profile, request } = action {
+                    probe = Some((profile, request));
                     continue;
                 }
                 if action == Action::CheckFunnel {
@@ -520,13 +478,27 @@ impl Bridge for Service {
                 let disconnected = action == Action::Retry;
                 let was_authorized = h.authorized;
                 let mut state = h.step(action);
-                let (metrics, finished) = h.io.report().unwrap_or_else(|e| {
-                    h.stop();
-                    state = ViewState::Problem(e);
-                    Default::default()
-                });
+                if !h.allowed {
+                    probe = None;
+                }
+                let (metrics, finished, tested, delivered) =
+                    h.io.report(
+                        probe
+                            .as_ref()
+                            .map(|(profile, key)| (*profile, key.as_str())),
+                    )
+                    .unwrap_or_else(|e| {
+                        h.stop();
+                        state = ViewState::Problem(e);
+                        Default::default()
+                    });
                 let gateway = h.registration.as_ref().map(|r| r.origin.clone());
                 let health = crate::native::Health {
+                    tested,
+                    confirmed: None,
+                    adapters: h.io.adapters(),
+                    custom: h.io.custom_profiles(),
+                    tasks_available: h.io.prompts_available().unwrap_or(false),
                     online: gateway.is_some(),
                     authorized: matches!(
                         state,
@@ -544,8 +516,7 @@ impl Bridge for Service {
                     chats: h.chats,
                     prompts: h.prompts,
                     inbound: h.io.agents_inbound(),
-                    hermes: h.io.hermes_default(),
-                    has_reader: h.io.chats_available(),
+                    has_reader: h.io.chats_available().unwrap_or(false),
                     agent_grant: h.io.agent_grant(),
                     total: metrics.total,
                     completed: metrics.completed,
@@ -553,6 +524,7 @@ impl Bridge for Service {
                     stage: metrics.stage,
                     failed: metrics.failed,
                 };
+                let receipt = probe.clone().filter(|_| delivered);
                 if !was_authorized && health.authorized && !cancel.load(SeqCst) {
                     ui.open();
                 }
@@ -582,6 +554,14 @@ impl Bridge for Service {
                                 s.health.subscribed = false;
                             } else {
                                 s.health = health;
+                                s.health.confirmed = s.setup_test.filter(|test| {
+                                    receipt
+                                        .as_ref()
+                                        .is_some_and(|(profile, key)| test.matches(profile, key))
+                                });
+                            }
+                            if !s.health.local {
+                                s.setup_test = None;
                             }
                             if reset {
                                 s.gateway.clear();

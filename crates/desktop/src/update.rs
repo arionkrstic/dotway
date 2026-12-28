@@ -113,6 +113,9 @@ pub enum UpdateError {
     DowngradeRejected,
     UnsafePath(&'static str),
     Network(String),
+    FeedUnavailable,
+    RateLimited,
+    InvalidFeed,
     Io(String),
     Backend(String),
 }
@@ -136,6 +139,9 @@ impl UpdateError {
             }
             Self::DowngradeRejected => "Older or prerelease updates are blocked.",
             Self::UnsafePath(_) => "Update blocked because the package path isn’t safe.",
+            Self::FeedUnavailable => "GitHub releases aren’t available. Try again later.",
+            Self::RateLimited => "GitHub blocked the update check. Try again later.",
+            Self::InvalidFeed => "Couldn’t read the release details. Try again later.",
             Self::Network(_) => "Couldn’t check GitHub Releases. Try again later.",
             Self::Io(_) => "Couldn’t access the update folder. Check permissions and try again.",
             Self::Backend(_) => "Couldn’t complete the update. Try again later.",
@@ -2848,6 +2854,9 @@ mod tests {
     fn user_messages_are_safe_static_strings() {
         for err in [
             UpdateError::NotConfigured,
+            UpdateError::FeedUnavailable,
+            UpdateError::RateLimited,
+            UpdateError::InvalidFeed,
             UpdateError::InvalidConfiguration("secret-internal"),
             UpdateError::NotInstalled,
             UpdateError::ApprovalMismatch,

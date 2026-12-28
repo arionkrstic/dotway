@@ -8,7 +8,7 @@ cargo test --manifest-path crates/desktop/Cargo.toml --test visual -- --ignored
 cargo run --manifest-path crates/desktop/Cargo.toml
 ```
 
-Linux needs D-Bus development headers and pkg-config at build time, an unlocked Secret Service collection at runtime, and a StatusNotifier host for tray recovery. Windows uses Credential Manager; macOS uses Keychain. Use a normal interactive desktop session, not an elevated account. The app does not install dependencies or change login, router or system settings. Headless scenes never attach the production worker.
+Linux needs D-Bus development headers and pkg-config at build time, an unlocked Secret Service collection at runtime, and a StatusNotifier host for tray recovery. Windows uses Credential Manager; macOS uses Keychain. Use a normal interactive desktop session, not an elevated account. The app does not install dependencies or change router settings. Manage startup with **Start Dot Way at login**. Headless scenes never attach the production worker.
 
 ## Connect
 
@@ -32,13 +32,28 @@ Disconnect and Exit Dot Way from the tray close admission, revoke the local leas
 
 After pairing, choose **Allow local agents**. With one event subscription and no policy file, a local client can message Dot and read that profile's bridge history. In your agent's MCP settings, set the command to the absolute path of `dotway-stdio` (`dotway-stdio.exe` on Windows) and arguments to `--profile` and `mcp-local`. For ACP use `--profile acp-local` and the Dot Way data directory as the workspace. Restart the client when re-enabling. The helper reads a short-lived capability from the OS credential store. Treat other processes with access to your user keyring as trusted. Block local agents to invalidate the listeners.
 
-After subscribing, turn on **Dot can read and create ACP chats** in Settings. Dot Way detects the installed Hermes ACP launcher; the default `hermes` profile allows listing, reading, searching and creating sessions in the home-directory workspace, not prompting or cancelling. Sessions in other workspaces, other Hermes profiles and chats that the ACP server cannot replay are not included. The Hermes gateway must be running. Reconnect in ChatGPT if the previous token only allows messages, and refresh the plugin tools after upgrading.
+### Supported adapters
 
-For **Hermes app chats**, also turn on **Dot can read default Hermes chats**. This separate, read-only permission allows `hermes-desktop` to read visible top-level Desktop and web GUI chats across workspaces in the default profile. It uses the installed Hermes environment's read-only persistence API. It excludes other profiles, CLI and ACP sessions, archived or hidden chats and delegated children. The switch requires a compatible Hermes virtual environment and resets when agent access stops.
+**Settings → Connect another agent** provides a separate setup prompt for each local MCP client. An agent can message Dot without giving Dot access to its sessions. The other direction needs the appropriate ACP executable installed and signed in locally. Restart Dot Way after installing one. Detection checks known locations, not the contents of an account; use `agent_capabilities` to check negotiated support.
+
+| App | ACP launch |
+| --- | --- |
+| [Grok Build](https://docs.x.ai/build/cli/headless-scripting) | `grok agent stdio` |
+| [Muse Code](https://meta-models.github.io/muse-code-sdk/1.5/guides/editors-acp/) | [muse-acp](https://github.com/BrokkAi/muse-acp) or experimental `muse acp` |
+| Hermes | `hermes-acp` |
+| OpenCode | `opencode acp` |
+| Pi | `pi-acp` (use an MCP extension for the reverse direction) |
+| [Codex](https://github.com/agentclientprotocol/codex-acp) | `codex-acp` |
+
+Grok Build and Muse Code are the local coding clients, not Grok Bot or the consumer Muse app. For other installs, use an explicit policy below. Dot Way checks `~/.local/bin`, app-specific bin folders, standard Unix binary paths and Windows app and npm locations. On Windows, use native executables, not shell shims. Dot Way never installs adapters. Approving access covers the listed agents, not just the client you last tested. Built-in task profiles use a `-prompts` suffix and only accept tasks in sessions they created.
+
+After subscribing, turn on **Dot can read and create sessions** in Settings. Dot Way detects the installed Hermes ACP launcher; the default `hermes` profile allows listing, reading, searching and creating sessions in the home-directory workspace, not prompting or cancelling. Sessions in other workspaces, other Hermes profiles and chats that the ACP server cannot replay are not included. The Hermes gateway must be running. Reconnect in ChatGPT if the previous token only allows messages, and refresh the plugin tools after upgrading.
+
+For **Hermes app chats**, also turn on **Session access → Read visible chats in the default profile**. This separate, read-only permission allows `hermes-desktop` to read visible top-level Desktop and web GUI chats across workspaces in the default profile. It uses the installed Hermes environment's read-only persistence API. It excludes other profiles, CLI and ACP sessions, archived or hidden chats and delegated children. This requires a compatible Hermes virtual environment.
 
 For `hermes-desktop` or [another configured ACP agent](../cloud/README.md), ask Dot to list sessions with `agent_list`, read one with `agent_read`, or search with `agent_search` (literal text) or `agent_semantic_search` (local word associations). Follow `nextPage` with `page` for longer lists and reads. Supply `session` to narrow either search. Otherwise search checks up to 32 authorized sessions, subject to time and size limits. Check `truncated` before treating a miss as conclusive. Semantic ranking uses up to 512 passages, needs related words in the corpus and uses no external embedding service. ACP results depend on the peer's listing and replay support.
 
-**Let Dot run or stop new Hermes tasks** is a separate switch, off by default. Turn it on only if you trust Dot to use Hermes tools with your local permissions. The `hermes-prompts` profile accepts prompts only for sessions created through that profile. It cannot take over an existing workspace chat. Turning it off blocks new calls but doesn’t recall work already sent.
+**Dot can run and stop tasks** is a separate switch, off by default. This applies to every enabled task profile, including custom ones. Enable it only if you trust Dot with those agents’ local tools. The `hermes-prompts` profile accepts prompts only for sessions created through that profile. It cannot take over an existing workspace chat. Turning it off blocks new calls but doesn’t recall work already sent.
 
 `agent_profiles` lists enabled profiles. Use `agent_list` to browse IDs, titles and dates, `agent_find` to search titles and IDs, `agent_read` to view a session, `agent_search` to search its messages, and `agent_new` with a unique request ID to create one. This profile uses local ACP. `workspace_history: true` on a profile explicitly allows history for sessions its ACP server lists with the exact approved workspace; it requires list, load and history. Omit it to retain the explicit ID allowlist.
 

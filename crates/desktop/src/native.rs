@@ -3,6 +3,11 @@ use crate::clipboard::Copies;
 use rune::{App, AppHandle, AppSpec, Key, TextEdit, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Health {
+    pub adapters: Option<u16>,
+    pub custom: bool,
+    pub tasks_available: bool,
+    pub tested: u16,
+    pub confirmed: Option<crate::catalog::Test>,
     pub total: u64,
     pub completed: u64,
     pub failures: u64,
@@ -16,13 +21,13 @@ pub(crate) struct Health {
     pub chats: bool,
     pub prompts: bool,
     pub inbound: bool,
-    pub hermes: bool,
     pub has_reader: bool,
     pub agent_grant: bool,
 }
 
 #[derive(Default)]
 pub struct Desktop {
+    pub(crate) setup_test: Option<crate::catalog::Test>,
     pub(crate) updates: crate::settings::Updates,
     pub(crate) window: Option<AppHandle<Desktop>>,
     pub(crate) confirm_restart: bool,
@@ -78,6 +83,37 @@ impl Desktop {
             }
         }
         self.notice = "Extract the entire Dot Way download so the client helper is beside the app.";
+    }
+    pub(crate) fn copy_setup(&mut self, agent: crate::catalog::Agent) {
+        if !self.health.local || !self.health.subscribed || self.health.adapters.is_none() {
+            return;
+        }
+        let Some(path) = std::env::current_exe()
+            .ok()
+            .map(|p| p.with_file_name(format!("dotway-stdio{}", std::env::consts::EXE_SUFFIX)))
+            .filter(|p| p.is_file() && p.to_str().is_some())
+        else {
+            self.notice = "Keep the client helper beside Dot Way and try again.";
+            return;
+        };
+        let test = crate::catalog::Test::new(agent);
+        if rune::is_headless()
+            || self
+                .copies
+                .put(Zeroizing::new(test.prompt(&path)), false)
+                .is_err()
+        {
+            self.notice = "Couldn’t copy the prompt. Try again.";
+            return;
+        }
+        self.setup_test = Some(test);
+        self.notice = "";
+        if let Some(bridge) = &mut self.bridge {
+            bridge.dispatch(Action::WatchSetup {
+                profile: agent.client(),
+                request: test.key(),
+            });
+        }
     }
 
     pub(crate) fn sign_in_result(&mut self, result: Result<&'static str, &'static str>) {
@@ -328,6 +364,28 @@ mod tests {
     }
 
     #[test]
+    fn additional_clients_do_not_reuse_a_profile_or_confirm_each_others_test() {
+        use crate::catalog::{Agent, Test};
+        let path = std::path::Path::new("client folder/dotway-stdio.exe");
+        let mut seen = std::collections::BTreeSet::new();
+        for agent in Agent::ALL {
+            let test = Test::new(agent);
+            let prompt = test.prompt(path);
+            assert!(seen.insert(agent.client()));
+            assert!(prompt.contains(&format!("mcp-{}", agent.client())));
+            assert!(!prompt.contains("mcp-local"));
+            assert!(
+                prompt.contains(&test.key())
+                    && prompt.contains("message_dot")
+                    && prompt.contains("bridge_receipt")
+            );
+            assert!(!test.matches("local", &test.key()));
+            assert!(!test.matches(agent.client(), &Test::new(agent).key()));
+            assert!(test.matches(agent.client(), &test.key()));
+            assert_eq!(prompt.contains("background=true"), agent == Agent::Hermes);
+        }
+    }
+    #[test]
     fn prompt_contains_verified_commands_and_approval_boundary() {
         let text = agent_prompt(std::path::Path::new("test path/dotway-stdio.exe"));
         for word in [
@@ -411,6 +469,41 @@ mod tests {
     }
 }
 
+fn settings_scene(s: &mut Desktop) {
+    if rune::is_headless() {
+        s.settings = true;
+        s.finished = true;
+        s.gateway = "bridge.example.org".into();
+        s.health = Health {
+            total: 5,
+            completed: 3,
+            failures: 1,
+            online: true,
+            authorized: true,
+            subscribed: true,
+            local: true,
+            inbound: true,
+            adapters: Some(crate::catalog::Agent::Hermes.bit() | crate::catalog::Agent::Muse.bit()),
+            tasks_available: true,
+            tested: crate::catalog::Agent::Hermes.bit(),
+            has_reader: true,
+            dot: true,
+            agent_grant: true,
+            ..Default::default()
+        };
+    }
+}
+fn setup_scene(s: &mut Desktop, done: bool) {
+    if rune::is_headless() {
+        settings_scene(s);
+        let agent = crate::catalog::Agent::Muse;
+        s.settings_page = crate::settings::SettingsPage::Client(agent);
+        s.setup_test = Some(crate::catalog::Test::new(agent));
+        if done {
+            s.health.confirmed = s.setup_test;
+        }
+    }
+}
 /// Run on the main thread. None builds the disconnected standalone shell.
 pub fn app(bridge: Option<Box<dyn Bridge>>) -> App<Desktop> {
     let spec = AppSpec {
@@ -433,26 +526,13 @@ pub fn app(bridge: Option<Box<dyn Bridge>>) -> App<Desktop> {
                     s.health.stage = 4;
                 }
             }),
-            ("settings", |s| {
+            ("settings", settings_scene),
+            ("agent-done", |s| setup_scene(s, true)),
+            ("agent-waiting", |s| setup_scene(s, false)),
+            ("agent-access", |s| {
                 if rune::is_headless() {
-                    s.settings = true;
-                    s.finished = true;
-                    s.gateway = "bridge.example.org".into();
-                    s.health = Health {
-                        total: 5,
-                        completed: 3,
-                        failures: 1,
-                        online: true,
-                        authorized: true,
-                        subscribed: true,
-                        local: true,
-                        inbound: true,
-                        hermes: true,
-                        has_reader: true,
-                        dot: true,
-                        agent_grant: true,
-                        ..Default::default()
-                    };
+                    settings_scene(s);
+                    s.health.dot = false;
                 }
             }),
             ("subscription", |s: &mut Desktop| {

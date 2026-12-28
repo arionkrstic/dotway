@@ -324,7 +324,137 @@ fn main() {
 fn tool(name: &str, a: Value) -> Value {
     json!({"name":name,"arguments":a})
 }
+async fn desktop_permissions() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    std::fs::write(cwd.join(".dotway-test-workspace"), []).unwrap();
+    let state = cwd.join(PEER_STATE);
+    let task_dir = cwd.join("tasks");
+    std::fs::create_dir(&task_dir).unwrap();
+    std::fs::write(task_dir.join(".dotway-test-workspace"), []).unwrap();
+    let c = open(&cwd.join("ledger"), Arc::new(Fake::default()));
+    let token = login_with(&c, "%20agents:act").await;
+    let call = |name: &str, args: Value| rpc(&c, &token, "tools/call", tool(name, args));
+    let prompts = Arc::new(AtomicBool::new(false));
+    // An ordinary ACP profile with this ID must not select the native reader.
+    let custom = json!({
+        "id":"hermes-desktop","workspace":cwd,"program":std::env::current_exe().unwrap(),
+        "args":["peer"],"sessions":["known"],
+        "agent":{"launch":true,"list":true,"load":true,"history":true,
+                 "create":true,"send":true,"cancel":true}
+    });
+    let mut tasks = custom.clone();
+    tasks["id"] = json!("studio-prompts");
+    tasks["sessions"] = json!([]);
+    let mut studio = tasks.clone();
+    studio["id"] = json!("studio");
+    studio["workspace_history"] = json!(true);
+    studio["agent"]["send"] = json!(false);
+    studio["agent"]["cancel"] = json!(false);
+    tasks["workspace"] = json!(task_dir);
+    let policy = json!({"owner":"owner","profiles":[custom,studio,tasks,
+        {"id":"client-studio","workspace":cwd,"channel":"default","dot":{"send":true,"history":true}}
+    ]});
+    // Simulate revocation as soon as the peer has audited the first load.
+    let revoke_after_load = Arc::new(AtomicBool::new(false));
+    let gate = {
+        let armed = revoke_after_load.clone();
+        let consent = prompts.clone();
+        let audit = state.clone();
+        Arc::new(move || {
+            if audit.exists() && armed.swap(false, SeqCst) {
+                consent.store(false, SeqCst);
+            }
+            true
+        })
+    };
+    let host = c
+        .desktop_routes_with_permissions(
+            policy.to_string().as_bytes(),
+            gate,
+            prompts.clone(),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        )
+        .unwrap();
+    assert!(rpc(&c, &token, "events/subscribe", sub()).await["result"].is_object());
+    let custom = json!({"profile":"hermes-desktop"});
+    let send = json!({"profile":"hermes-desktop","session":"known","request":"once","text":"ok"});
+    let cancel = json!({"profile":"hermes-desktop","session":"known","request":"once"});
+    let task = json!({"profile":"studio-prompts","request":"create"});
+    c.set_dot_access(false);
+    assert_eq!(
+        call("agent_profiles", json!({})).await["result"]["structuredContent"]["profiles"],
+        json!([])
+    );
+    assert_eq!(call("agent_list", custom.clone()).await, 401);
+    assert!(host.listen("client-studio", Protocol::Mcp).is_ok());
+    c.set_dot_access(true);
+    assert_eq!(
+        call("agent_profiles", json!({})).await["result"]["structuredContent"]["profiles"],
+        json!(["hermes-desktop", "studio"])
+    );
+    assert!(call("agent_new", task.clone()).await["result"].is_null());
+    assert!(call("agent_send", send.clone()).await["result"].is_null());
+    assert_eq!(
+        call("agent_cancel", cancel.clone()).await["error"]["code"],
+        -32010
+    );
+    assert!(!state.exists());
+    for name in ["agent_profile", "agent_capabilities"] {
+        let info = call(name, custom.clone()).await;
+        let actions = info["result"]["structuredContent"]["actions"]
+            .as_array()
+            .unwrap();
+        assert!(actions.contains(&json!("agent_read")));
+        assert!(!actions.contains(&json!("agent_send")));
+        assert!(!actions.contains(&json!("agent_cancel")));
+    }
+    prompts.store(true, SeqCst);
+    revoke_after_load.store(true, SeqCst);
+    assert!(call("agent_send", send.clone()).await["result"].is_null());
+    assert!(!prompts.load(SeqCst));
+    assert_eq!(
+        audit_count(&load_peer_state(&state), "session/prompt", None, None),
+        0
+    );
+    let read = json!({"profile":"hermes-desktop","session":"known"});
+    assert!(call("agent_read", read.clone()).await["result"].is_object());
+    prompts.store(true, SeqCst);
+    assert!(
+        call("agent_profile", custom.clone())
+            .await
+            .to_string()
+            .contains("agent_send")
+    );
+    assert!(call("agent_send", send.clone()).await["result"].is_object());
+    let foreign =
+        json!({"profile":"studio-prompts","session":"known","request":"foreign","text":"no"});
+    assert!(call("agent_send", foreign).await["result"].is_null());
+    let created = call("agent_new", task).await;
+    assert_eq!(created["result"]["structuredContent"]["session"], "fresh");
+    let owned = json!({"profile":"studio-prompts","session":"fresh","request":"owned","text":"ok"});
+    assert!(call("agent_send", owned).await["result"].is_object());
+    prompts.store(false, SeqCst);
+    let mut retry = send;
+    retry["request"] = json!("blocked");
+    assert!(call("agent_send", retry).await["result"].is_null());
+    assert_eq!(call("agent_cancel", cancel).await["error"]["code"], -32010);
+    for path in [state, task_dir.join(PEER_STATE)] {
+        assert_eq!(
+            audit_count(&load_peer_state(&path), "session/prompt", None, None),
+            1
+        );
+    }
+    assert!(call("agent_read", read.clone()).await["result"].is_object());
+    host.revoke("hermes-desktop").unwrap();
+    assert_eq!(call("agent_read", read).await, 401);
+}
+
 async fn run() {
+    desktop_permissions().await;
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
     std::fs::write(cwd.join(".dotway-test-workspace"), []).unwrap();

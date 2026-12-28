@@ -38,6 +38,8 @@ struct Identity {
     generation: u64,
     #[serde(default)]
     finished: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preferences: Option<Preferences>,
 }
 impl Drop for Identity {
     fn drop(&mut self) {
@@ -56,6 +58,7 @@ impl Identity {
             relay_key: None,
             generation: 0,
             finished: false,
+            preferences: None,
         }
     }
     #[cfg(any(feature = "relay", test))]
@@ -345,6 +348,7 @@ pub(super) struct Live {
     pub cancel: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     lease: Option<Lease>,
+    listening: bool,
     gate: Option<Arc<Gate>>,
     store: Option<Store>,
     cloud: Option<Cloud>,
@@ -364,6 +368,7 @@ impl Live {
             cancel: Arc::default(),
             closed: Arc::default(),
             lease: None,
+            listening: false,
             gate: None,
             store: None,
             cloud: None,
@@ -445,17 +450,31 @@ impl Live {
     pub(super) fn agents_inbound(&self) -> bool {
         self.agents.as_ref().is_some_and(|a| a.inbound())
     }
-    pub(super) fn report(&self) -> Result<(dotway_cloud::BridgeHealth, bool), Fault> {
-        let stats = self
+    pub(super) fn adapters(&self) -> Option<u16> {
+        self.agents.as_ref()?.desktop_agents()
+    }
+    pub(super) fn custom_profiles(&self) -> bool {
+        self.agents.as_ref().is_some_and(|a| a.custom_profiles())
+    }
+    pub(super) fn report(
+        &self,
+        probe: Option<(&str, &str)>,
+    ) -> Result<(dotway_cloud::BridgeHealth, bool, u16, bool), Fault> {
+        let (stats, clients, confirmed) = self
             .cloud
             .as_ref()
-            .map(Cloud::health)
+            .map(|cloud| cloud.client_health(probe))
             .transpose()
             .map_err(|_| STORAGE)?
             .unwrap_or_default();
         Ok((
             stats,
             self.store.as_ref().is_some_and(|s| s.identity.finished) && stats.completed > 0,
+            crate::catalog::Agent::ALL
+                .into_iter()
+                .filter(|app| clients.contains(app.client()))
+                .fold(0, |mask, app| mask | app.bit()),
+            confirmed,
         ))
     }
     fn running(&mut self) -> Result<(), Fault> {
@@ -470,6 +489,7 @@ impl Live {
 }
 impl Backend for Live {
     fn enable(&mut self, route: Route, input: Option<String>) -> Result<Registration, Fault> {
+        self.store = None;
         self.closed = Arc::default();
         self.front = Arc::new(Mutex::new(Front::new()));
         let app = gateway(self.front.clone(), self.cancel.clone(), self.closed.clone());
@@ -564,6 +584,7 @@ impl Backend for Live {
             approve,
             Arc::new(Https),
         )?;
+        cloud.set_local_access(false);
         cloud.set_dot_access(false);
         if store.identity.callback.is_none() {
             store.identity.callback = Some(callback.into());
@@ -629,11 +650,20 @@ impl Backend for Live {
     fn available(&self) -> bool {
         self.agents.is_some()
     }
-    fn prompts_available(&self) -> bool {
-        self.hermes_default() && self.agent_grant()
+    fn prompts_available(&self) -> Result<bool, Fault> {
+        if !self.agents.as_ref().is_some_and(|a| a.task_support()) {
+            return Ok(false);
+        }
+        self.cloud
+            .as_ref()
+            .ok_or(STOPPED)?
+            .agent_grant()
+            .map_err(|_| STORAGE)
     }
-    fn chats_available(&self) -> bool {
-        self.prompts_available() && self.agents.as_ref().is_some_and(|a| a.has_reader())
+    fn chats_available(&self) -> Result<bool, Fault> {
+        Ok(self.hermes_default()
+            && self.prompts_available()?
+            && self.agents.as_ref().is_some_and(|a| a.has_reader()))
     }
     fn set_chats(&mut self, on: bool) {
         if let Some(lease) = &self.lease {
@@ -645,23 +675,70 @@ impl Backend for Live {
             lease.prompts.store(on, SeqCst);
         }
     }
-    fn renewal_binding(&self) -> Option<String> {
-        self.cloud.as_ref()?.renewal_binding().ok().flatten()
+    fn renewal_binding(&self) -> Result<Option<String>, Fault> {
+        self.cloud
+            .as_ref()
+            .ok_or(STOPPED)?
+            .renewal_binding()
+            .map_err(|_| STORAGE)
     }
-    fn suspend(&mut self) -> Result<(), Fault> {
-        // Keep the already pinned policy; never reload agents.json on auto-resume.
-        let cloud = self.cloud.as_ref().ok_or(STOPPED)?;
-        cloud.set_dot_access(false);
-        cloud.set_local_access(false);
+    fn consent_key(&self) -> Option<String> {
+        self.agents.as_ref()?.consent_key()
+    }
+    fn preferences(&self) -> Option<&Preferences> {
+        self.store.as_ref()?.identity.preferences.as_ref()
+    }
+    fn save_preferences(&mut self, value: Option<Preferences>) -> Result<(), Fault> {
+        let store = self.store.as_mut().ok_or(STORAGE)?;
+        let old = std::mem::replace(&mut store.identity.preferences, value);
+        if let Err(error) = store.identity.store(&store.entry) {
+            store.identity.preferences = old;
+            return Err(error);
+        }
         Ok(())
     }
-    fn access(&mut self, local: bool, dot: bool) -> Result<(), Fault> {
+    fn suspend(&mut self) -> Result<(), Fault> {
+        // Disabling local_access terminates the IPC accept loop. Pause the
+        // pinned profile gate instead; only this same lease can resume.
+        self.cloud.as_ref().ok_or(STOPPED)?.set_dot_access(false);
+        self.lease
+            .as_ref()
+            .ok_or(STOPPED)?
+            .session
+            .store(false, SeqCst);
+        Ok(())
+    }
+    fn access(&mut self, local: bool, dot: bool, scope: &Scope) -> Result<(), Fault> {
         let cloud = self.cloud.as_ref().ok_or(STOPPED)?.clone();
         cloud.set_dot_access(false);
-        cloud.set_local_access(local);
-        if self.lease.is_some() != (local || dot) {
-            self.permission(local || dot)?;
+        if !local && !dot {
+            return self.permission(false);
         }
+        // A dot-only lease has no running IPC listeners. Retire it first;
+        // the local gate must already be open when Local starts its listeners.
+        if local && !self.listening && self.lease.is_some() {
+            self.permission(false)?;
+        }
+        cloud.set_local_access(local);
+        self.listening = local;
+        if self.lease.is_none() {
+            self.permission(true)?;
+        }
+        // Recheck after startup and before resuming a paused profile.
+        let (auth, subscribed) = self.status()?;
+        if !auth || self.renewal_binding()? != scope.binding || self.consent_key() != scope.policy {
+            self.permission(false)?;
+            self.save_preferences(None)?;
+            return Err(STOPPED);
+        }
+        if !subscribed || self.cancel.load(SeqCst) {
+            return Err(STOPPED);
+        }
+        self.lease
+            .as_ref()
+            .ok_or(STOPPED)?
+            .session
+            .store(true, SeqCst);
         cloud.set_dot_access(dot);
         Ok(())
     }
@@ -701,9 +778,17 @@ impl Backend for Live {
         next.store(&store.entry)
     }
     fn permission(&mut self, on: bool) -> Result<(), Fault> {
-        // Parent integration: lease is per explicit local grant, not per OAuth token.
+        if !on {
+            self.listening = false;
+            if let Some(cloud) = &self.cloud {
+                cloud.set_dot_access(false);
+                cloud.set_local_access(false);
+            }
+        }
         if let Some(old) = self.lease.take() {
             old.session.store(false, SeqCst);
+            old.chats.store(false, SeqCst);
+            old.prompts.store(false, SeqCst);
             if let Some(a) = &mut self.agents {
                 a.stop();
             }
@@ -727,20 +812,24 @@ impl Backend for Live {
     }
     fn stop(&mut self) {
         self.closed.store(true, SeqCst);
+        let _ = self.permission(false);
         self.verified = None;
         self.secret.lock().unwrap().take();
         self.child.take();
         if let Some(server) = self.server.take() {
             server.abort();
         }
-        let _ = self.permission(false);
         self.gate = None;
         if let Some(rt) = self.runtime.take() {
             rt.shutdown_timeout(Duration::from_secs(2));
         }
         self.front = Arc::new(Mutex::new(Front::new()));
         self.cloud = None;
-        self.store = None;
+        // Cancellation can interrupt an in-flight poll before the queued
+        // disconnect/reset is handled. Keep its identity until that teardown.
+        if !self.cancel.load(SeqCst) {
+            self.store = None;
+        }
     }
 }
 impl Drop for Live {

@@ -4,7 +4,9 @@ use std::{fs, path::Path, process::Command};
 #[test]
 #[ignore = "renders native Rune frames to target/visual"]
 fn render_onboarding() {
-    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/visual");
+    let out = std::env::var_os("DOTWAY_VISUAL_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target/visual"));
     fs::create_dir_all(&out).unwrap();
     let scenarios = [
         #[cfg(feature = "relay")]
@@ -23,7 +25,7 @@ fn render_onboarding() {
         ),
         (
             "confirm",
-            "Are you sure you want to start over?",
+            "Start over?",
             r#"[{"t":0.2,"type":"tap","key":"restart"}]"#,
         ),
         (
@@ -80,6 +82,38 @@ fn render_onboarding() {
         ("active", "Copy", ""),
         ("done", "Finish", ""),
         ("settings", "Agent permissions", ""),
+        ("agent-done", "Connection successful!", ""),
+        ("agent-waiting", "Copy a new prompt", ""),
+        (
+            "agent-access",
+            "Allow session access",
+            r#"[{"t":0.2,"type":"tap","key":"dot"}]"#,
+        ),
+        (
+            "add",
+            "Connect another agent",
+            r#"[{"t":0.2,"type":"tap","key":"add-agent"}]"#,
+        ),
+        (
+            "muse",
+            "Copy setup prompt",
+            r#"[{"t":0.2,"type":"tap","key":"add-agent"},{"t":0.65,"type":"tap","key":"client-muse"}]"#,
+        ),
+        (
+            "grok",
+            "Grok Build",
+            r#"[{"t":0.2,"type":"tap","key":"add-agent"},{"t":0.65,"type":"tap","key":"client-grok"}]"#,
+        ),
+        (
+            "agent-back",
+            "Connect another agent",
+            r#"[{"t":0.2,"type":"tap","key":"add-agent"},{"t":0.55,"type":"tap","key":"client-muse"},{"t":0.95,"type":"tap","key":"back"}]"#,
+        ),
+        (
+            "scope",
+            "Session access",
+            r#"[{"t":0.2,"type":"tap","key":"scope"}]"#,
+        ),
         (
             "details",
             "Total requests",
@@ -159,6 +193,14 @@ fn render_onboarding() {
             if matches!(
                 scenario,
                 "pairing"
+                    | "agent-done"
+                    | "agent-waiting"
+                    | "agent-access"
+                    | "add"
+                    | "scope"
+                    | "muse"
+                    | "grok"
+                    | "agent-back"
                     | "confirm"
                     | "cancel-restart"
                     | "subscription"
@@ -193,6 +235,11 @@ fn render_onboarding() {
                     } else if matches!(
                         scenario,
                         "details"
+                            | "add"
+                            | "scope"
+                            | "muse"
+                            | "grok"
+                            | "agent-back"
                             | "settings-bottom"
                             | "settings-back"
                             | "reset-review"
@@ -261,8 +308,9 @@ fn render_onboarding() {
                     "connected",
                     "local",
                     "dot",
-                    "hermes-chats",
-                    "hermes-prompts",
+                    "scope",
+                    "add-agent",
+                    "tasks",
                     "health-check",
                     "close-tray",
                     "startup",
@@ -281,6 +329,15 @@ fn render_onboarding() {
                     "author-underline",
                 ],
                 "details" => &["back", "reset", "change-gateway"],
+                "scope" => &["back", "desktop-chats"],
+                "add" | "agent-back" => &[
+                    "back",
+                    "client-muse",
+                    "client-grok",
+                    "client-pi",
+                    "client-other",
+                ],
+                "grok" | "muse" => &["back", "copy-setup"],
                 "reset-review" => &["cancel-reset", "confirm-reset"],
                 "subscribed" => &["next", "settings", "confirmed"],
                 _ => &[],
@@ -467,16 +524,17 @@ fn render_onboarding() {
                 );
             }
             if matches!(scenario, "settings" | "settings-back" | "settings-bottom") {
-                assert!(json.contains("Dot can read and create ACP chats"));
-                assert!(json.contains("Dot can read default Hermes chats"));
-                assert!(json.contains("Let Dot run or stop new Hermes tasks"));
+                assert!(json.contains("Dot can read and create sessions"));
+                assert!(json.contains("Dot can run and stop tasks"));
+                assert!(json.contains("Connect another agent"));
+                assert!(!json.contains("Hermes"));
                 for hidden in ["Total requests", "Reset connection"] {
                     assert!(!json.contains(hidden), "{stem:?}: unexpected {hidden}");
                 }
             }
             if matches!(scenario, "relay" | "cancel-pairing") {
                 assert!(
-                    json.contains("Connect any AI agent to ChatGPT Dots.")
+                    json.contains("Connect your local agents to Dot in ChatGPT.")
                         && !json.contains("client secret")
                         && !json.contains("Cloudflare relay")
                 );

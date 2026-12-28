@@ -356,9 +356,24 @@ impl Cloud {
         })
     }
     pub fn health(&self) -> Result<BridgeHealth> {
+        self.client_health(None).map(|(metrics, _, _)| metrics)
+    }
+    /// Desktop-only activity summary. A past delivery or a different client's
+    /// receipt must never complete a new setup test. No chat contents leave here.
+    pub fn client_health(
+        &self,
+        probe: Option<(&str, &str)>,
+    ) -> Result<(BridgeHealth, std::collections::BTreeSet<String>, bool)> {
         self.update(|l| {
             let mut h = BridgeHealth::default();
+            let mut clients = std::collections::BTreeSet::new();
+            let mut confirmed = false;
             for e in &l.entries {
+                if e.delivered && e.session.session == "mcp" && e.receipt.status == Status::Complete
+                {
+                    clients.insert(e.session.agent.clone());
+                    confirmed |= probe == Some((e.session.agent.as_str(), e.key.as_str()));
+                }
                 h.total += 1;
                 h.failed = matches!(e.receipt.status, Status::Rejected(_));
                 h.failures += u64::from(h.failed);
@@ -373,7 +388,7 @@ impl Cloud {
                 h.stage = 4;
                 h.failed = false;
             }
-            Ok(h)
+            Ok((h, clients, confirmed))
         })
     }
     pub fn disconnect(&self) -> Result<()> {

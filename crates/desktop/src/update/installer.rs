@@ -1,5 +1,6 @@
 use super::{UpdateError, decode_lower_hex_fixed};
 use ed25519_dalek::{Signature, VerifyingKey};
+use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
@@ -34,6 +35,14 @@ fn verify_bytes(
 }
 
 fn get(url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
+    let (status, data) = request(url, limit)?;
+    if status != StatusCode::OK {
+        return Err(UpdateError::Network(status.to_string()));
+    }
+    Ok(data)
+}
+
+fn request(url: &str, limit: u64) -> Result<(StatusCode, Vec<u8>), UpdateError> {
     use reqwest::{blocking::Client, redirect::Policy};
     let client = Client::builder()
         .https_only(true)
@@ -45,7 +54,11 @@ fn get(url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
             30
         }))
         .redirect(Policy::custom(|attempt| {
-            if attempt.previous().len() < 4
+            if !attempt
+                .previous()
+                .iter()
+                .any(|url| url.host_str() == Some("api.github.com"))
+                && attempt.previous().len() < 4
                 && matches!(
                     attempt.url().host_str(),
                     Some(
@@ -68,8 +81,9 @@ fn get(url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
         .get(url)
         .send()
         .map_err(|_| UpdateError::Network("request".into()))?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(UpdateError::Network(response.status().to_string()));
+    let status = response.status();
+    if status != StatusCode::OK {
+        return Ok((status, Vec::new()));
     }
     let mut data = Vec::new();
     response
@@ -79,7 +93,7 @@ fn get(url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
     if data.len() as u64 > limit {
         return Err(UpdateError::IntegrityMismatch("oversized response"));
     }
-    Ok(data)
+    Ok((status, data))
 }
 
 impl From<std::io::Error> for UpdateError {
@@ -113,13 +127,7 @@ const REPO: &str = "arionkrstic/dotway";
 const KEY: &str = "a3ffbdcac759b7c633e241475243036536a00bba2c56d46615cf5389ea804cfe";
 use super::native::{Release, select};
 pub(crate) fn check() -> Result<Option<Release>, UpdateError> {
-    let json = get(
-        &format!("https://api.github.com/repos/{REPO}/releases/latest"),
-        super::MAX_MANIFEST_BYTES,
-    )?;
-    select(
-        &json,
-        REPO,
+    check_with(
         env!("CARGO_PKG_VERSION"),
         if cfg!(target_os = "linux")
             && std::env::current_exe()?.as_path() != std::path::Path::new("/opt/dotway/Dot Way")
@@ -129,9 +137,37 @@ pub(crate) fn check() -> Result<Option<Release>, UpdateError> {
             std::env::consts::OS
         },
         std::env::consts::ARCH,
+        request,
     )
-    .map_err(|_| UpdateError::InvalidPackage("release"))
 }
+
+fn check_with(
+    current: &str,
+    os: &str,
+    arch: &str,
+    mut fetch: impl FnMut(&str, u64) -> Result<(StatusCode, Vec<u8>), UpdateError>,
+) -> Result<Option<Release>, UpdateError> {
+    let releases = format!("https://api.github.com/repos/{REPO}/releases");
+    let (status, body) = fetch(&format!("{releases}/latest"), super::MAX_MANIFEST_BYTES)?;
+    let confirm = status == StatusCode::NOT_FOUND;
+    let (status, body) = if confirm {
+        fetch(&releases, super::MAX_MANIFEST_BYTES)?
+    } else {
+        (status, body)
+    };
+    match status {
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => Err(UpdateError::RateLimited),
+        StatusCode::OK if confirm => {
+            super::native::confirm_no_stable(&body, REPO).map_err(|_| UpdateError::InvalidFeed)?;
+            Ok(None)
+        }
+        StatusCode::OK => {
+            select(&body, REPO, current, os, arch).map_err(|_| UpdateError::InvalidFeed)
+        }
+        _ => Err(UpdateError::FeedUnavailable),
+    }
+}
+
 pub(crate) fn install(release: &Release) -> Result<(), UpdateError> {
     let signature = get(&release.signature_url, super::MAX_SIGNATURE_FILE_BYTES)?;
     let bytes = get(&release.url, release.size)?;
@@ -149,6 +185,93 @@ pub(crate) fn install(release: &Release) -> Result<(), UpdateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "manual public GitHub metadata check only; never downloads an installer"]
+    fn public_release_metadata_only() {
+        let offer = check().expect("public release check");
+        eprintln!("New stable installer available: {}", offer.is_some());
+    }
+    fn fixture(replies: Vec<(StatusCode, &[u8])>) -> Result<Option<Release>, UpdateError> {
+        let mut replies = replies.into_iter();
+        let mut urls = [
+            "https://api.github.com/repos/arionkrstic/dotway/releases/latest",
+            "https://api.github.com/repos/arionkrstic/dotway/releases",
+        ]
+        .into_iter();
+        let result = check_with("0.1.0", "windows", "x86_64", |url, limit| {
+            assert_eq!(url, urls.next().unwrap());
+            assert_eq!(limit, super::super::MAX_MANIFEST_BYTES);
+            let (status, body) = replies.next().unwrap();
+            Ok((status, body.to_vec()))
+        });
+        assert!(replies.next().is_none());
+        result
+    }
+
+    #[test]
+    fn latest_not_found_requires_a_valid_nonstable_feed() {
+        let fallback =
+            |body: &[u8]| fixture(vec![(StatusCode::NOT_FOUND, b""), (StatusCode::OK, body)]);
+        assert_eq!(fallback(b"[]"), Ok(None));
+        assert_eq!(
+            fallback(br#"[{"tag_name":"v0.1","draft":false,"prerelease":true,"assets":[]}]"#),
+            Ok(None)
+        );
+        for bad in [
+            "not JSON",
+            "{}",
+            "[null]",
+            r#"[{"tag_name":"v0.1","draft":false,"prerelease":true,"assets":[null]}]"#,
+            r#"[{"draft":false,"prerelease":true}]"#,
+            r#"[{"tag_name":"v0.1","draft":false,"prerelease":"true","assets":[]}]"#,
+            r#"[{"tag_name":"v1.0","draft":false,"prerelease":false,"assets":[]}]"#,
+        ] {
+            assert_eq!(fallback(bad.as_bytes()), Err(UpdateError::InvalidFeed));
+        }
+    }
+
+    #[test]
+    fn stable_windows_offer_uses_only_latest() {
+        let name = "DotWay-Windows-AMD64-Setup.exe";
+        let base = format!("https://github.com/{REPO}/releases/download/v0.2/{name}");
+        let body = serde_json::to_vec(&serde_json::json!({
+            "tag_name": "v0.2", "draft": false, "prerelease": false,
+            "assets": [
+                {"name": name, "size": 42, "browser_download_url": base},
+                {"name": format!("{name}.sig"), "size": 128,
+                 "browser_download_url": format!("{base}.sig")}
+            ]
+        }))
+        .unwrap();
+        let offer = fixture(vec![(StatusCode::OK, &body)]).unwrap().unwrap();
+        assert_eq!(offer.version, "0.2.0");
+        assert_eq!(offer.url, base);
+    }
+
+    #[test]
+    fn errors_never_mean_no_update() {
+        for (status, error) in [
+            (StatusCode::NOT_FOUND, UpdateError::FeedUnavailable),
+            (StatusCode::FORBIDDEN, UpdateError::RateLimited),
+            (StatusCode::TOO_MANY_REQUESTS, UpdateError::RateLimited),
+            (StatusCode::BAD_GATEWAY, UpdateError::FeedUnavailable),
+            (StatusCode::OK, UpdateError::InvalidFeed),
+        ] {
+            if status != StatusCode::NOT_FOUND {
+                assert_eq!(fixture(vec![(status, b"{}")]), Err(error.clone()));
+            }
+            assert_eq!(
+                fixture(vec![(StatusCode::NOT_FOUND, b""), (status, b"{}")]),
+                Err(error)
+            );
+        }
+        let offline = UpdateError::Network("offline".into());
+        assert_eq!(
+            check_with("0.1.0", "windows", "x86_64", |_, _| Err(offline.clone())),
+            Err(offline)
+        );
+    }
+
     #[test]
     fn detached_python_signature_binds_release_and_bytes() {
         let key = "b46937d3aa18092ebad902ab94bc38d7aaa5f66ee92aa09dd7f37f6575297f2e";

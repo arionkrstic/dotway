@@ -5,6 +5,31 @@ use serde_json::{Value, json};
 const ADDRESS: &str = "https://bridge.example.org";
 const CB: &str = "https://chatgpt.com/connector/oauth/test";
 
+#[test]
+fn legacy_identity_has_no_consent_and_preferences_round_trip() {
+    let mut raw = serde_json::to_value(Identity::fresh()).unwrap();
+    raw.as_object_mut().unwrap().remove("preferences");
+    let mut id: Identity = serde_json::from_value(raw).unwrap();
+    assert!(id.preferences.is_none());
+    id.preferences = Some(Preferences {
+        scope: Scope {
+            id: id.id.clone(),
+            origin: ADDRESS.into(),
+            callback: CB.into(),
+            binding: Some("subscription".into()),
+            policy: Some("policy".into()),
+        },
+        choices: Choices {
+            local: false,
+            dot: true,
+            chats: false,
+            prompts: true,
+        },
+    });
+    let loaded: Identity = serde_json::from_slice(&serde_json::to_vec(&id).unwrap()).unwrap();
+    assert!(loaded.preferences == id.preferences);
+}
+
 struct Echo;
 impl Transport for Echo {
     fn post(&self, w: Webhook) -> Result<dotway_cloud::Response, Error> {
@@ -315,6 +340,19 @@ async fn exercise(address: &str) {
         session: Arc::new(AtomicBool::new(true)),
         cancel: Arc::default(),
     };
+    reopened.set_local_access(false);
+    let inbound = Lease {
+        session: Arc::new(AtomicBool::new(true)),
+        ..lease.clone()
+    };
+    agents.start(reopened.clone(), OWNER, inbound).unwrap();
+    assert!(agents.admitting());
+    assert!(
+        ticket.get_password().is_err(),
+        "inbound-only access must not publish credentials"
+    );
+    agents.stop();
+    reopened.set_local_access(true);
     agents
         .start(reopened.clone(), OWNER, lease.clone())
         .unwrap();

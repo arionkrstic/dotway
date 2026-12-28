@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::{Adapter, Agent};
 use dotway_cloud::{Host, Ipc, Protocol};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -80,6 +81,7 @@ fn hermes_program(home: &std::path::Path, data: &std::path::Path) -> Option<Path
         .or_else(|| available.next())
 }
 pub(super) struct Local {
+    adapters: Vec<Adapter>,
     hermes: Option<(PathBuf, PathBuf)>,
     dir: PathBuf,
     vault: Vault,
@@ -101,6 +103,17 @@ impl Local {
             _ => Err(POLICY),
         }
     }
+    // An existing add-on (including the documented OpenCode example) owns its
+    // workspace. Never add a broader history or task grant alongside it.
+    fn selected<'a>(&'a self, policy: &'a Value) -> impl Iterator<Item = &'a Adapter> {
+        self.adapters.iter().filter(move |app| {
+            let id = app.agent.id();
+            let tasks = format!("{id}-prompts");
+            !policy["profiles"]
+                .as_array()
+                .is_some_and(|ps| ps.iter().any(|p| p["id"] == id || p["id"] == tasks))
+        })
+    }
     fn merge(&self, policy: &mut Value, channel: &str) -> Result<(), Fault> {
         let mut profiles = vec![
             json!({"id":"local","workspace":self.dir,"channel":channel,"dot":{"create":true,"send":true,"history":true,"load":true}}),
@@ -112,7 +125,21 @@ impl Local {
             profiles.push(json!({"id":"hermes-prompts","program":program,"workspace":workspace,"agent":{"launch":true,"create":true,"list":true,"load":true,"history":true,"send":true,"cancel":true}}));
             profiles.push(json!({"id":"hermes","program":program,"workspace":workspace,"workspace_history":true,"agent":{"launch":true,"create":true,"list":true,"load":true,"history":true}}));
         }
+        for app in self.selected(policy) {
+            let id = app.agent.id();
+            profiles.push(json!({"id":id, "program":app.program, "args":app.args, "workspace":app.workspace, "workspace_history":true,"agent":{"launch":true,"create":true,"list":true,"load":true,"history":true}}));
+            profiles.push(json!({"id":format!("{id}-prompts"),"program":app.program,"args":app.args,"workspace":app.workspace,"agent":{"launch":true,"create":true,"list":true,"load":true,"history":true,"send":true,"cancel":true}}));
+        }
+        for app in Agent::ALL {
+            profiles.push(json!({"id":app.client(), "workspace":self.dir, "channel":channel, "dot":{"send":true,"history":true}}));
+        }
         let extra = policy["profiles"].as_array_mut().ok_or(POLICY)?;
+        if extra
+            .iter()
+            .any(|item| profiles.iter().any(|p| p["id"] == item["id"]))
+        {
+            return Err(POLICY);
+        }
         profiles.append(extra);
         *extra = profiles;
         Ok(())
@@ -124,6 +151,7 @@ impl Local {
         Self {
             dir,
             hermes: None,
+            adapters: vec![],
             vault: Box::new(vault),
             host: None,
             tickets: vec![],
@@ -131,12 +159,54 @@ impl Local {
         }
     }
     pub(super) fn discover(mut self) -> Self {
-        if let (Some(home), Some(data)) = (dirs::home_dir(), dirs::data_local_dir())
-            && let Some(program) = hermes_program(&home, &data)
-        {
-            self.hermes = Some((program, home));
+        if let (Some(home), Some(data)) = (dirs::home_dir(), dirs::data_local_dir()) {
+            self.detect(&home, &data);
         }
         self
+    }
+    fn detect(&mut self, home: &std::path::Path, data: &std::path::Path) {
+        self.hermes = hermes_program(home, data).map(|p| (p, home.into()));
+        self.adapters = Agent::ALL
+            .into_iter()
+            .filter_map(|a| a.detect(home, data))
+            .collect();
+    }
+    fn policy_key(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let (mut policy, defaults) = self.configuration(OWNER).ok()?;
+        // The actual subscription is bound independently. Include every launch path,
+        // argument, workspace and custom grant in the consent comparison.
+        if defaults {
+            self.merge(&mut policy, "subscription").ok()?;
+        }
+        Some(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&policy).ok()?)
+        ))
+    }
+    fn default_agents(&self) -> Option<u16> {
+        let (policy, defaults) = self.configuration(OWNER).ok()?;
+        let hermes = if self.hermes.is_some() {
+            Agent::Hermes.bit()
+        } else {
+            0
+        };
+        defaults.then(|| {
+            self.selected(&policy)
+                .fold(hermes, |mask, a| mask | a.agent.bit())
+        })
+    }
+    fn capability(&self, name: &str) -> bool {
+        self.configuration(OWNER).is_ok_and(|(policy, defaults)| {
+            defaults && (self.hermes.is_some() || self.selected(&policy).next().is_some())
+                || policy["profiles"].as_array().is_some_and(|ps| {
+                    ps.iter()
+                        .any(|p| p["agent"]["launch"] == true && p["agent"][name] == true)
+                })
+        })
+    }
+    fn can_prompt(&self) -> bool {
+        self.capability("send")
     }
     pub(super) fn admitting(&self) -> bool {
         self.lease.as_ref().is_some_and(Lease::active)
@@ -152,6 +222,18 @@ fn reader_python(program: &std::path::Path) -> Option<PathBuf> {
     (python.is_file() && bin.parent()?.join("pyvenv.cfg").is_file()).then_some(python)
 }
 impl Agents for Local {
+    fn consent_key(&self) -> Option<String> {
+        self.policy_key()
+    }
+    fn desktop_agents(&self) -> Option<u16> {
+        self.default_agents()
+    }
+    fn custom_profiles(&self) -> bool {
+        self.dir.join("agents.json").is_file()
+    }
+    fn task_support(&self) -> bool {
+        self.can_prompt()
+    }
     fn has_reader(&self) -> bool {
         self.hermes
             .as_ref()
@@ -159,7 +241,7 @@ impl Agents for Local {
             .is_some()
     }
     fn inbound(&self) -> bool {
-        self.dir.join("agents.json").is_file() || self.hermes_default()
+        self.capability("launch")
     }
     fn hermes_default(&self) -> bool {
         self.hermes.is_some()
@@ -188,17 +270,15 @@ impl Agents for Local {
             .ok_or(POLICY)?;
         let guard = lease.clone();
         let gate = Arc::new(move || guard.active());
-        let host = if generated {
-            cloud.desktop_routes_with_consent(
+        let host = cloud
+            .desktop_routes_with_permissions(
                 &bytes,
                 gate,
                 lease.prompts.clone(),
                 lease.chats.clone(),
+                generated,
             )
-        } else {
-            cloud.desktop_routes(&bytes, gate)
-        }
-        .map_err(|_| POLICY)?;
+            .map_err(|_| POLICY)?;
         let mut tickets = vec![];
         for p in profiles {
             let id = p["id"].as_str().ok_or(POLICY)?;
@@ -211,7 +291,7 @@ impl Agents for Local {
                     Protocol::Acp,
                 ),
             ] {
-                if enabled {
+                if enabled && cloud.local_access_enabled() {
                     let ipc = host.listen(id, mode).map_err(|_| POLICY)?;
                     let entry = (self.vault)(&format!("{prefix}-{id}"))?;
                     entry
@@ -243,6 +323,106 @@ impl Agents for Local {
 }
 #[cfg(test)]
 #[test]
+fn explicit_adapter_workspace_wins_over_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let program = bin.join(format!("opencode{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&program, []).unwrap();
+    let policy = json!({"owner":"desktop","include_defaults":true,"profiles":[{"id":"opencode","program":program,"workspace":bin,"args":["acp","--pure"],"agent":{"launch":true,"list":true}}]});
+    std::fs::write(home.join("agents.json"), policy.to_string()).unwrap();
+    let mut local = Local::new(home.into(), |_| panic!("no live credentials"));
+    local.detect(home, home);
+    let (mut policy, _) = local.configuration(OWNER).unwrap();
+    local.merge(&mut policy, "test").unwrap();
+    assert_eq!(local.default_agents(), Some(0));
+    assert!(local.inbound() && !local.can_prompt());
+    let profiles = policy["profiles"].as_array().unwrap();
+    assert!(!profiles.iter().any(|p| p["id"] == "opencode-prompts"));
+    assert_eq!(
+        profiles.iter().find(|p| p["id"] == "opencode").unwrap()["workspace"],
+        json!(bin)
+    );
+}
+#[cfg(test)]
+#[test]
+fn alternate_adapter_paths_work_without_a_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    for (app, name) in [
+        (Agent::Grok, ".bin/grok"),
+        (Agent::Muse, ".local/bin/muse-acp"),
+        (Agent::Pi, ".local/bin/pi-acp"),
+        (Agent::Codex, ".local/bin/codex-acp"),
+    ] {
+        let program = home.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, []).unwrap();
+        let detected = app.detect(home, home).unwrap();
+        assert_eq!(detected.program, program);
+        if app != Agent::Grok {
+            assert!(detected.args.is_empty());
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn detected_agents_have_separate_messaging_history_and_task_scopes() {
+    use crate::catalog::Agent;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["grok", "muse", "opencode"] {
+        std::fs::write(
+            bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+            [],
+        )
+        .unwrap();
+    }
+    std::fs::write(bin.join("codex-acp.cmd"), []).unwrap();
+    let mut local = Local::new(home.into(), |_| panic!("no live credentials"));
+    let original = local.policy_key().unwrap();
+    local.detect(home, home);
+    assert_ne!(local.policy_key().unwrap(), original);
+    assert!(local.inbound() && local.can_prompt());
+    let (mut policy, _) = local.configuration(OWNER).unwrap();
+    local.merge(&mut policy, "test").unwrap();
+    let profiles = policy["profiles"].as_array().unwrap();
+    let profile = |id: &str| profiles.iter().find(|p| p["id"] == id).unwrap();
+    assert!(!profiles.iter().any(|p| p["id"] == "codex"));
+    for (id, args) in [
+        ("grok", json!(["agent", "stdio"])),
+        ("muse", json!(["acp"])),
+        ("opencode", json!(["acp"])),
+    ] {
+        let read = profile(id);
+        let task = profile(&format!("{id}-prompts"));
+        assert_eq!(read["args"], args);
+        assert_eq!(task["args"], args);
+        assert_eq!(read["workspace"], json!(home));
+        assert_eq!(read["workspace_history"], true);
+        assert_ne!(read["agent"]["send"], true);
+        assert_ne!(task["workspace_history"], true);
+        assert_eq!(task["agent"]["send"], true);
+        assert_eq!(task["agent"]["cancel"], true);
+    }
+    for agent in Agent::ALL {
+        let client = profile(agent.client());
+        assert_eq!(client["dot"]["send"], true);
+        assert_eq!(client["dot"]["history"], true);
+        assert!(client["agent"].is_null());
+        assert_eq!(client["channel"], "test");
+    }
+    let path = home.join("agents.json");
+    std::fs::write(&path,r#"{"owner":"desktop","profiles":[{"id":"custom","workspace":"X","agent":{"launch":true,"send":true}}]}"#).unwrap();
+    assert!(local.can_prompt());
+    assert_eq!(local.default_agents(), None);
+    std::fs::write(path, "{").unwrap();
+    assert!(local.policy_key().is_none());
+}
+#[test]
 fn custom_profiles_only_keep_hermes_when_explicitly_requested() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -264,7 +444,11 @@ fn custom_profiles_only_keep_hermes_when_explicitly_requested() {
             .iter()
             .map(|p| p["id"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["local", "hermes-prompts", "hermes", "other"]
+        ["local", "hermes-prompts", "hermes"]
+            .into_iter()
+            .chain(Agent::ALL.map(Agent::client))
+            .chain(["other"])
+            .collect::<Vec<_>>()
     );
     let mut collision = policy.clone();
     collision["profiles"][0]["id"] = json!("hermes-desktop");
