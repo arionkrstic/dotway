@@ -311,7 +311,7 @@ impl Cloud {
             }
             Err(Error::Storage) => fail(-32603, "Storage unavailable"),
             Err(Error::Denied) => Err(Error::Denied),
-            Err(Error::Uncertain) if name == "agent_post" => fail(
+            Err(Error::Uncertain) if matches!(name, "agent_post" | "agent_post_and_wake") => fail(
                 -32000,
                 "Could not confirm delivery. Check the chat before taking further action. Do not resend.",
             ),
@@ -326,10 +326,15 @@ impl Cloud {
                 },
             ),
             Err(Error::Conflict) => fail(-32000, "Request closed or idempotency conflict"),
-            Err(Error::Invalid) if method == "tools/call" && name == "agent_post" => fail(
-                -32602,
-                "Provide profile, session, request_id (1–128 bytes), and nonblank text (up to 65536 bytes).",
-            ),
+            Err(Error::Invalid)
+                if method == "tools/call"
+                    && matches!(name, "agent_post" | "agent_post_and_wake") =>
+            {
+                fail(
+                    -32602,
+                    "Provide profile, session, request_id (1–128 bytes), and nonblank text (up to 65536 bytes).",
+                )
+            }
             Err(Error::Invalid) if method == "tools/call" && !agent => fail(
                 -32602,
                 match name {
@@ -569,5 +574,76 @@ mod tests {
             .unwrap();
         assert_eq!(missing_routes["error"]["code"], -32019);
         assert!(!missing_routes.to_string().contains("secret-body"));
+    }
+
+    #[test]
+    fn agent_post_and_wake_schema_description_scope_and_non_echoing_errors() {
+        let wrong_scope = fixture("messages:reply");
+        let list = wrong_scope
+            .rpc("fixture", request("tools/list", json!({})))
+            .unwrap()
+            .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let wake = tools
+            .iter()
+            .find(|t| t["name"] == "agent_post_and_wake")
+            .expect("agent_post_and_wake schema must exist");
+        assert_eq!(
+            wake["inputSchema"]["required"],
+            json!(["profile", "session", "request_id", "text"])
+        );
+        assert_eq!(wake["inputSchema"]["additionalProperties"], false);
+        let props = wake["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(props.len(), 4);
+        for key in ["profile", "session", "request_id", "text"] {
+            assert!(props.contains_key(key));
+        }
+        assert_eq!(
+            wake["securitySchemes"],
+            json!([{"type": "oauth2", "scopes": ["agents:act"]}])
+        );
+        let description = wake["description"].as_str().unwrap();
+        assert!(description.contains("owner-requested wake"));
+        assert!(description.contains("never trigger a reply loop"));
+
+        assert_eq!(
+            wrong_scope.rpc(
+                "fixture",
+                request(
+                    "tools/call",
+                    json!({"name":"agent_post_and_wake","arguments":{"profile":"hermes-desktop","session":"s1","request_id":"r1","text":"secret-body"}})
+                )
+            ),
+            Err(Error::Denied)
+        );
+
+        let ok_scope = fixture("agents:act");
+        let missing_routes = ok_scope
+            .rpc(
+                "fixture",
+                request(
+                    "tools/call",
+                    json!({"name":"agent_post_and_wake","arguments":{"profile":"hermes-desktop","session":"s1","request_id":"r1","text":"secret-body"}})
+                )
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(missing_routes["error"]["code"], -32019);
+        assert!(!missing_routes.to_string().contains("secret-body"));
+
+        let invalid = ok_scope
+            .rpc(
+                "fixture",
+                request(
+                    "tools/call",
+                    json!({"name":"agent_post_and_wake","arguments":{"profile":"hermes-desktop","session":"s1","text":"secret-body"}})
+                )
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(invalid["error"]["code"], -32602);
+        let hint = invalid["error"]["message"].as_str().unwrap();
+        assert!(hint.contains("request_id"));
+        assert!(!invalid.to_string().contains("secret-body"));
     }
 }

@@ -30,6 +30,7 @@ impl Choices {
             Action::Dot(on) => self.dot = *on,
             Action::HermesChats(on) => self.chats = *on,
             Action::HermesPosts(on) => self.posts = *on,
+            Action::HermesWake(on) => self.wake = *on,
             Action::HermesPrompts(on) => self.prompts = *on,
             Action::Files(on) => self.files = *on,
             _ => return false,
@@ -37,6 +38,7 @@ impl Choices {
         self.chats &= self.dot;
         self.posts &= self.dot && self.chats;
         self.prompts &= self.dot;
+        self.wake &= self.posts && self.prompts;
         self.files &= self.dot || self.local;
         true
     }
@@ -51,6 +53,7 @@ impl<B: Backend> Host<B> {
                 | Action::Dot(false)
                 | Action::HermesChats(false)
                 | Action::HermesPosts(false)
+                | Action::HermesWake(false)
                 | Action::HermesPrompts(false)
                 | Action::Files(false)
         ) && let Some(mut saved) = self.io.preferences().cloned()
@@ -119,6 +122,7 @@ impl<B: Backend> Host<B> {
             self.dot = false;
             self.chats = false;
             self.posts = false;
+            self.wake = false;
             self.prompts = false;
             self.files = false;
             // An action queued against the old scope cannot grant the new one.
@@ -129,6 +133,7 @@ impl<B: Backend> Host<B> {
                 dot: self.dot,
                 chats: self.chats,
                 posts: self.posts,
+                wake: self.wake,
                 prompts: self.prompts,
                 files: self.files,
             };
@@ -162,6 +167,7 @@ impl<B: Backend> Host<B> {
         next.chats = next.dot && next.chats && self.io.chats_available()?;
         next.posts = next.chats && next.posts;
         next.prompts = next.dot && next.prompts && self.io.prompts_available()?;
+        next.wake &= next.posts && next.prompts;
 
         let active = next.local || next.dot;
         next.files &= active;
@@ -182,6 +188,9 @@ impl<B: Backend> Host<B> {
         if changed || next.prompts != self.prompts {
             self.io.set_prompts(next.prompts);
         }
+        if changed || next.wake != self.wake {
+            self.io.set_wake(next.wake);
+        }
         if explicit {
             let saved = (active && scope.durable()).then(|| Preferences {
                 scope: scope.clone(),
@@ -196,6 +205,7 @@ impl<B: Backend> Host<B> {
         self.dot = next.dot;
         self.chats = next.chats;
         self.posts = next.posts;
+        self.wake = next.wake;
         self.prompts = next.prompts;
         self.files = next.files;
         Ok(())

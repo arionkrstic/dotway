@@ -161,8 +161,22 @@ fn permissions_are_independent_and_revoke_on_subscription_loss() {
     assert!(x.posts && x.io.lease_posts && !x.prompts);
     x.step(Action::HermesPrompts(true));
     assert!(x.prompts && x.posts && x.io.lease_posts);
+    assert!(!x.wake && !x.io.lease_wake);
+    x.step(Action::HermesWake(true));
+    assert!(x.wake && x.io.lease_wake);
+    x.step(Action::HermesPrompts(false));
+    assert!(!x.wake && !x.io.lease_wake);
+    x.step(Action::HermesPrompts(true));
+    assert!(!x.wake && !x.io.lease_wake);
+    x.step(Action::HermesWake(true));
+    x.step(Action::HermesPosts(false));
+    assert!(!x.wake && !x.io.lease_wake);
+    x.step(Action::HermesPosts(true));
+    assert!(!x.wake && !x.io.lease_wake);
+    x.step(Action::HermesWake(true));
     x.step(Action::HermesChats(false));
     assert!(!x.chats && !x.posts && !x.io.lease_chats && !x.io.lease_posts && x.prompts);
+    assert!(!x.wake && !x.io.lease_wake);
     x.step(Action::HermesChats(true));
     assert!(x.chats && !x.posts && !x.io.lease_posts);
     x.step(Action::HermesPosts(true));
@@ -236,6 +250,7 @@ struct Fake {
     fail: bool,
     lease_chats: bool,
     lease_posts: bool,
+    lease_wake: bool,
     lease_prompts: bool,
     lease_files: bool,
     no_reader: bool,
@@ -266,6 +281,9 @@ impl Backend for Fake {
     }
     fn set_posts(&mut self, on: bool) {
         self.lease_posts = self.allowed && on;
+    }
+    fn set_wake(&mut self, on: bool) {
+        self.lease_wake = self.allowed && on;
     }
     fn set_files(&mut self, on: bool) {
         self.lease_files = on && self.allowed;
@@ -318,6 +336,7 @@ impl Backend for Fake {
         // Model a backend that replaces its lease on every access change.
         self.lease_chats = false;
         self.lease_posts = false;
+        self.lease_wake = false;
         self.lease_prompts = false;
         self.lease_files = false;
         self.allowed = on;
@@ -329,6 +348,7 @@ impl Backend for Fake {
         self.allowed = false;
         self.lease_chats = false;
         self.lease_posts = false;
+        self.lease_wake = false;
         self.lease_prompts = false;
         self.lease_files = false;
     }
@@ -369,6 +389,8 @@ fn restart_is_offline_and_installs_optional_consent_on_the_new_lease() {
         h.step(Action::HermesChats(chats));
         h.step(Action::HermesPosts(posts));
         h.step(Action::HermesPrompts(prompts));
+        h.step(Action::HermesWake(true));
+        assert_eq!(h.io.lease_wake, chats && posts && prompts);
         h.step(Action::Quit);
         let mut h = Host::new(h.io);
         assert!(!h.io.active && !h.io.allowed);
@@ -378,6 +400,7 @@ fn restart_is_offline_and_installs_optional_consent_on_the_new_lease() {
             (h.io.lease_chats, h.io.lease_posts, h.io.lease_prompts),
             (chats, posts, prompts)
         );
+        assert_eq!(h.io.lease_wake, chats && posts && prompts);
     }
 }
 

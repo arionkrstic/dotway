@@ -109,6 +109,25 @@ pub(super) fn post(
     request_id: &str,
     text: &str,
 ) -> Result<Value> {
+    report(p, session, request_id, text, false)
+}
+
+pub(super) fn wake(
+    p: &super::Profile,
+    session: &str,
+    request_id: &str,
+    text: &str,
+) -> Result<Value> {
+    report(p, session, request_id, text, true)
+}
+
+fn report(
+    p: &super::Profile,
+    session: &str,
+    request_id: &str,
+    text: &str,
+    wake: bool,
+) -> Result<Value> {
     if !super::valid(session)
         || !super::valid(request_id)
         || text.trim().is_empty()
@@ -116,13 +135,27 @@ pub(super) fn post(
     {
         return Err(Error::Invalid);
     }
+    let mut data = json!({"session":session,"request_id":request_id,"text":text});
+    if wake {
+        data["wake"] = json!(true);
+    }
     let receipt = invoke(
         p.policy.program.as_deref().ok_or(Error::Denied)?,
         &p.policy.workspace,
-        json!({"session":session,"request_id":request_id,"text":text}),
+        data,
         &p.stop,
         true,
     )?;
+    report_receipt(session, wake, receipt)
+}
+
+fn report_receipt(session: &str, wake: bool, receipt: Value) -> Result<Value> {
+    if wake {
+        if receipt != json!([session, "accepted"]) {
+            return Err(Error::Remote);
+        }
+        return Ok(json!({"sessionId":session,"status":"accepted"}));
+    }
     if receipt != json!([session, "stored"]) {
         return Err(Error::Remote);
     }
@@ -250,6 +283,18 @@ fn invoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_requires_exact_admission_not_a_passive_receipt() {
+        let accepted = json!(["target", "accepted"]);
+        assert_eq!(
+            report_receipt("target", true, accepted.clone()).unwrap(),
+            json!({"sessionId":"target", "status":"accepted"})
+        );
+        assert!(report_receipt("other", true, accepted.clone()).is_err());
+        assert!(report_receipt("target", false, accepted).is_err());
+        assert!(report_receipt("target", true, json!(["target", "stored"])).is_err());
+    }
 
     #[test]
     fn session_is_data_only() {

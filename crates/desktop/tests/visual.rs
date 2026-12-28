@@ -349,7 +349,7 @@ fn render_onboarding() {
                     "author-underline",
                 ],
                 "details" => &["back", "reset", "change-gateway"],
-                "scope" => &["back", "desktop-chats", "desktop-posts"],
+                "scope" => &["back", "desktop-chats", "desktop-posts", "desktop-wake"],
                 "add" | "agent-back" => &[
                     "back",
                     "client-muse",

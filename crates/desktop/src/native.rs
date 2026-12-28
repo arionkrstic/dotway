@@ -20,6 +20,7 @@ pub(crate) struct Health {
     pub dot: bool,
     pub chats: bool,
     pub posts: bool,
+    pub wake: bool,
     pub prompts: bool,
     pub files: bool,
     pub inbound: bool,
@@ -490,6 +491,8 @@ fn settings_scene(s: &mut Desktop) {
             tested: crate::catalog::Agent::Hermes.bit(),
             has_reader: true,
             chats: true,
+            posts: true,
+            prompts: true,
             dot: true,
             agent_grant: true,
             ..Default::default()

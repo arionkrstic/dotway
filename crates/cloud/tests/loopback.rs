@@ -200,6 +200,11 @@ async fn main() {
         let report = json!({"profile":"hermes-desktop","session":"desktop","request_id":"report-1","text":"report Ω"});
         assert!(call("agent_post", report.clone()).await["error"].is_object());
         posts.store(true, SeqCst);
+        consent.store(true, SeqCst);
+        let caps = call("agent_capabilities", json!({"profile":"hermes-desktop"})).await;
+        assert_eq!(caps["result"]["structuredContent"]["reportWake"], false);
+        assert!(call("agent_post_and_wake", report.clone()).await["error"].is_object());
+        consent.store(false, SeqCst);
         let receipt = call("agent_post", report.clone()).await;
         assert_eq!(
             receipt["result"]["structuredContent"],

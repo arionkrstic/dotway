@@ -140,6 +140,15 @@ With that permission and `agents:act`, call `agent_post` with profile
 128 bytes) and `text` (up to 65536 UTF-8 bytes). A `stored` receipt confirms
 history readback, not a screen refresh or a reply. Never resend an uncertain
 post. Check the chat instead. This tool does not run the agent.
+
+For an explicitly requested response, check `reportWake: true` and use
+`agent_post_and_wake` **instead of** `agent_post` with the same fields.
+This requires separate report, task and wake permissions. Use an existing
+idle chat in the default profile with the Hermes gateway running. `accepted`
+means Hermes admitted the turn, not that the model finished. Both delivery
+modes share one request ID per target. Never send a second copy, fall back to
+a passive post, or turn an automated reply into another wake.
+
 `hermes-acp` lists ACP sessions, not the full Desktop catalog. For cross-chat
 `agent_search` and `agent_semantic_search`, pass the returned `nextPage` as
 `page` with the same query until absent. Pages are independently ranked and

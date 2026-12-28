@@ -60,6 +60,7 @@ struct Profile {
     gate: Arc<dyn Fn() -> bool + Send + Sync>,
     prompts: Option<Arc<AtomicBool>>,
     posts: Option<Arc<AtomicBool>>,
+    wake: Option<Arc<AtomicBool>>,
     native: bool,
     desktop: bool,
     policy: Policy,
@@ -114,6 +115,16 @@ impl Profile {
             && self.policy.id.ends_with("-prompts")
             && self.policy.sessions.is_empty()
             && self.policy.workspace_history != Some(true);
+        let post = self.native
+            && self.policy.id == "hermes-desktop"
+            && p.list
+            && p.load
+            && p.history
+            && self.policy.workspace_history == Some(true)
+            && self
+                .posts
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst));
         p.launch
             && (tasks || !task_only)
             && match name {
@@ -126,15 +137,14 @@ impl Profile {
                 "agent_send" => tasks && p.send,
                 "agent_result" => tasks && p.send,
                 "agent_cancel" => tasks && p.cancel && p.send,
-                "agent_post" => {
-                    self.native
-                        && self.policy.id == "hermes-desktop"
-                        && p.list
-                        && p.load
-                        && p.history
-                        && self.policy.workspace_history == Some(true)
+                "agent_post" => post,
+                "agent_post_and_wake" => {
+                    post && self
+                        .wake
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::SeqCst))
                         && self
-                            .posts
+                            .prompts
                             .as_ref()
                             .is_some_and(|flag| flag.load(Ordering::SeqCst))
                 }
@@ -273,7 +283,28 @@ impl Cloud {
             gate,
             Some(prompts),
             native_hermes.then_some(chats),
-            native_hermes.then_some(posts),
+            native_hermes.then_some((posts, None)),
+        )
+    }
+    /// Only the desktop can grant wake access. Legacy post callers stay passive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn desktop_routes_with_wake(
+        &self,
+        policy: &[u8],
+        gate: Arc<dyn Fn() -> bool + Send + Sync>,
+        prompts: Arc<AtomicBool>,
+        chats: Arc<AtomicBool>,
+        native_hermes: bool,
+        posts: Arc<AtomicBool>,
+        wake: Arc<AtomicBool>,
+    ) -> Result<Host> {
+        self.attach(
+            policy,
+            true,
+            gate,
+            Some(prompts),
+            native_hermes.then_some(chats),
+            native_hermes.then_some((posts, Some(wake))),
         )
     }
     fn attach(
@@ -283,7 +314,7 @@ impl Cloud {
         gate: Arc<dyn Fn() -> bool + Send + Sync>,
         prompt_consent: Option<Arc<AtomicBool>>,
         chat_consent: Option<Arc<AtomicBool>>,
-        post_consent: Option<Arc<AtomicBool>>,
+        post_consent: Option<(Arc<AtomicBool>, Option<Arc<AtomicBool>>)>,
     ) -> Result<Host> {
         let file: File = serde_json::from_slice(policy).map_err(|_| Error::Invalid)?;
         if file.owner != self.0.config.owner {
@@ -344,7 +375,14 @@ impl Cloud {
                     subscription: subscription.clone(),
                     gate: profile_gate,
                     prompts: prompt_consent.clone(),
-                    posts: post_consent.clone().filter(|_| native),
+                    posts: post_consent
+                        .as_ref()
+                        .filter(|_| native)
+                        .map(|(posts, _)| posts.clone()),
+                    wake: post_consent
+                        .as_ref()
+                        .filter(|_| native)
+                        .and_then(|(_, wake)| wake.clone()),
                     native,
                     desktop,
                     policy,
@@ -445,7 +483,7 @@ impl a::Ledger for Claims {
             })
     }
 }
-const ACTIONS: [(&str, &str, &[&str]); 13] = [
+const ACTIONS: [(&str, &str, &[&str]); 14] = [
     (
         "agent_capabilities",
         "Check negotiated actions for an approved ACP adapter or native reader. Does not create a session or send a prompt.",
@@ -509,6 +547,11 @@ const ACTIONS: [(&str, &str, &[&str]); 13] = [
     (
         "agent_post",
         "Post a labeled external report to an exact existing hermes-desktop chat without starting a turn. Use a unique request_id. Never resend an uncertain post.",
+        &["session", "request_id", "text"],
+    ),
+    (
+        "agent_post_and_wake",
+        "Post a labeled external report to an exact existing hermes-desktop chat and wake Hermes. Use only for an owner-requested wake; never trigger a reply loop or chain automatic replies. Use a unique request_id. Never resend an uncertain post.",
         &["session", "request_id", "text"],
     ),
 ];
@@ -1163,7 +1206,11 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
         && !(workspace_history
             && matches!(
                 name,
-                "agent_read" | "agent_search" | "agent_semantic_search" | "agent_post"
+                "agent_read"
+                    | "agent_search"
+                    | "agent_semantic_search"
+                    | "agent_post"
+                    | "agent_post_and_wake"
             ))
     {
         return Err(Error::Agent(a::Error::Denied));
@@ -1177,18 +1224,18 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             .collect();
         if name == "agent_capabilities" {
             json!({"profile":id,"protocol":"hermes-desktop","actions":actions,"readOnly":!p.allows("agent_post"),
-                "passivePost":p.allows("agent_post"),"sessionList":p.allows("agent_list"),"sessionLoad":p.allows("agent_read"),"workspaceHistory":workspace_history})
+                "passivePost":p.allows("agent_post"),"reportWake":p.allows("agent_post_and_wake"),"sessionList":p.allows("agent_list"),"sessionLoad":p.allows("agent_read"),"workspaceHistory":workspace_history})
         } else {
             json!({"profile":id,"actions":actions,"workspaceHistory":workspace_history,"approvedSessionCount":(p.policy.agent.list && !workspace_history).then_some(sessions.len())})
         }
-    } else if p.native && name == "agent_post" {
+    } else if p.native && matches!(name, "agent_post" | "agent_post_and_wake") {
         let _guard = p
             .client
             .try_lock()
             .map_err(|_| Error::Agent(a::Error::Busy))?;
         let request_id = args["request_id"].as_str().ok_or(Error::Invalid)?;
         let text = args["text"].as_str().ok_or(Error::Invalid)?;
-        let claim = hash(&json!([id, "post", session, request_id]).to_string());
+        let claim = post_claim(id, session, request_id);
         c.update(|l| {
             check(l)?;
             if l.closed.contains(&Session {
@@ -1203,7 +1250,12 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             }
             Ok(())
         })?;
-        deliver_native_post(p, session, request_id, text).map_err(|_| Error::Uncertain)?
+        match name {
+            "agent_post" => deliver_native_post(p, session, request_id, text),
+            "agent_post_and_wake" => deliver_native_wake(p, session, request_id, text),
+            _ => Err(a::Error::Invalid),
+        }
+        .map_err(|_| Error::Uncertain)?
     } else if p.native {
         let _guard = p
             .client
@@ -1472,8 +1524,16 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
 type PostHook = Box<dyn FnMut(&Profile, &str, &str, &str) -> a::Result<Value>>;
 
 #[cfg(test)]
+type WakeHook = Box<dyn FnMut(&Profile, &str, &str, &str) -> a::Result<Value>>;
+
+#[cfg(test)]
 thread_local! {
     static TEST_POST: std::cell::RefCell<Option<PostHook>> = const { std::cell::RefCell::new(None) };
+    static TEST_WAKE: std::cell::RefCell<Option<WakeHook>> = const { std::cell::RefCell::new(None) };
+}
+
+fn post_claim(profile: &str, session: &str, request_id: &str) -> String {
+    hash(&json!([profile, "post", session, request_id]).to_string())
 }
 
 fn deliver_native_post(
@@ -1491,6 +1551,23 @@ fn deliver_native_post(
         return res;
     }
     native::post(p, session, request_id, text)
+}
+
+fn deliver_native_wake(
+    p: &Profile,
+    session: &str,
+    request_id: &str,
+    text: &str,
+) -> a::Result<Value> {
+    #[cfg(test)]
+    if let Some(res) = TEST_WAKE.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .map(|f| f(p, session, request_id, text))
+    }) {
+        return res;
+    }
+    native::wake(p, session, request_id, text)
 }
 
 #[cfg(test)]
@@ -1998,7 +2075,6 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-
         let policy = json!({
             "owner": "owner",
             "profiles": [
@@ -2170,5 +2246,479 @@ mod tests {
             Err(Error::Denied)
         );
         assert_eq!(calls.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn agent_post_and_wake_requires_posts_and_prompts_and_reports_capability() {
+        struct ResetHooks;
+        impl Drop for ResetHooks {
+            fn drop(&mut self) {
+                TEST_POST.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                TEST_WAKE.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+            }
+        }
+        let _reset = ResetHooks;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let cloud = test_cloud("default");
+        let policy = json!({
+            "owner": "owner",
+            "profiles": [
+                {
+                    "id": "hermes-desktop",
+                    "channel": "default",
+                    "workspace": dir.path(),
+                    "program": exe,
+                    "workspace_history": true,
+                    "agent": {"launch": true, "list": true, "load": true, "history": true}
+                },
+                {
+                    "id": "hermes",
+                    "channel": "default",
+                    "workspace": dir.path(),
+                    "program": exe,
+                    "workspace_history": true,
+                    "agent": {"launch": true, "list": true, "load": true, "history": true}
+                }
+            ]
+        });
+        let prompts = Arc::new(AtomicBool::new(false));
+        let chats = Arc::new(AtomicBool::new(true));
+        let posts = Arc::new(AtomicBool::new(true));
+        let host = cloud
+            .desktop_routes_with_wake(
+                policy.to_string().as_bytes(),
+                Arc::new(|| true),
+                prompts.clone(),
+                chats.clone(),
+                true,
+                posts.clone(),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap();
+
+        let post_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let wake_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        {
+            let calls = post_calls.clone();
+            TEST_POST.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |p, session, req, _text| {
+                    assert_eq!(p.policy.id, "hermes-desktop");
+                    calls.lock().unwrap().push(req.to_owned());
+                    Ok(json!({
+                        "sessionId": session,
+                        "status": "stored",
+                        "turnStarted": false
+                    }))
+                }));
+            });
+        }
+        {
+            let calls = wake_calls.clone();
+            TEST_WAKE.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |p, session, req, _text| {
+                    assert_eq!(p.policy.id, "hermes-desktop");
+                    calls.lock().unwrap().push(req.to_owned());
+                    Ok(json!({
+                        "sessionId": session,
+                        "status": "accepted"
+                    }))
+                }));
+            });
+        }
+
+        let call = |name: &str, profile: &str, req: &str, text: &str| {
+            action(
+                &cloud,
+                "access",
+                &json!({
+                    "name": name,
+                    "arguments": {
+                        "profile": profile,
+                        "session": "s1",
+                        "request_id": req,
+                        "text": text
+                    }
+                }),
+            )
+        };
+        let capabilities = |profile: &str| {
+            action(
+                &cloud,
+                "access",
+                &json!({"name": "agent_capabilities", "arguments": {"profile": profile}}),
+            )
+            .unwrap()
+        };
+
+        // Passive post stays available with posts only; wake is denied by default.
+        let caps = capabilities("hermes-desktop");
+        assert_eq!(caps["structuredContent"]["passivePost"], true);
+        assert_eq!(caps["structuredContent"]["reportWake"], false);
+        assert!(
+            !caps["structuredContent"]["actions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("agent_post_and_wake"))
+        );
+        assert_eq!(
+            call(
+                "agent_post_and_wake",
+                "hermes-desktop",
+                "r-wake-denied",
+                "hi"
+            ),
+            Err(Error::Agent(a::Error::Denied))
+        );
+        assert!(wake_calls.lock().unwrap().is_empty());
+        let passive = call("agent_post", "hermes-desktop", "r-passive", "hi").unwrap();
+        assert_eq!(
+            passive["structuredContent"],
+            json!({"sessionId": "s1", "status": "stored", "turnStarted": false})
+        );
+        assert_eq!(post_calls.lock().unwrap().len(), 1);
+
+        // Exact hermes-desktop only.
+        prompts.store(true, Ordering::SeqCst);
+        assert_eq!(
+            call("agent_post_and_wake", "hermes", "r-other", "hi"),
+            Err(Error::Agent(a::Error::Denied))
+        );
+        assert!(wake_calls.lock().unwrap().is_empty());
+
+        // Wake confirms admission, not completion.
+        let caps = capabilities("hermes-desktop");
+        assert_eq!(caps["structuredContent"]["reportWake"], true);
+        assert!(
+            caps["structuredContent"]["actions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("agent_post_and_wake"))
+        );
+        let woke = call("agent_post_and_wake", "hermes-desktop", "r-wake", "hi").unwrap();
+        assert_eq!(
+            woke["structuredContent"],
+            json!({"sessionId": "s1", "status": "accepted"})
+        );
+        assert_eq!(wake_calls.lock().unwrap().len(), 1);
+        assert_eq!(wake_calls.lock().unwrap()[0], "r-wake");
+
+        // Turning off posts or prompts, or revoking, denies without delivery.
+        posts.store(false, Ordering::SeqCst);
+        assert_eq!(
+            call("agent_post_and_wake", "hermes-desktop", "r-posts-off", "hi"),
+            Err(Error::Agent(a::Error::Denied))
+        );
+        posts.store(true, Ordering::SeqCst);
+        prompts.store(false, Ordering::SeqCst);
+        assert_eq!(
+            call(
+                "agent_post_and_wake",
+                "hermes-desktop",
+                "r-prompts-off",
+                "hi"
+            ),
+            Err(Error::Agent(a::Error::Denied))
+        );
+        prompts.store(true, Ordering::SeqCst);
+        host.revoke("hermes-desktop").unwrap();
+        assert_eq!(
+            call(
+                "agent_post_and_wake",
+                "hermes-desktop",
+                "r-revoked-wake",
+                "hi"
+            ),
+            Err(Error::Denied)
+        );
+        assert_eq!(
+            call("agent_post", "hermes-desktop", "r-revoked-post", "hi"),
+            Err(Error::Denied)
+        );
+        assert_eq!(post_calls.lock().unwrap().len(), 1);
+        assert_eq!(wake_calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn agent_post_and_wake_requires_some_true_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let cloud = test_cloud("default");
+        let policy = json!({
+            "owner": "owner",
+            "profiles": [{
+                "id": "hermes-desktop",
+                "channel": "default",
+                "workspace": dir.path(),
+                "program": exe,
+                "workspace_history": true,
+                "agent": {"launch": true, "list": true, "load": true, "history": true}
+            }]
+        });
+        let flag = |v| Some(Arc::new(AtomicBool::new(v)));
+        let allowed = |prompts, wake| {
+            let host = cloud
+                .attach(
+                    policy.to_string().as_bytes(),
+                    true,
+                    Arc::new(|| true),
+                    prompts,
+                    flag(true),
+                    Some((Arc::new(AtomicBool::new(true)), wake)),
+                )
+                .unwrap();
+            let p = &host.routes.profiles["hermes-desktop"];
+            assert!(p.allows("agent_post"));
+            p.allows("agent_post_and_wake")
+        };
+        assert!(!allowed(flag(true), None));
+        assert!(!allowed(flag(true), flag(false)));
+        assert!(!allowed(None, flag(true)));
+        assert!(!allowed(flag(false), flag(true)));
+        assert!(allowed(flag(true), flag(true)));
+    }
+
+    #[test]
+    fn agent_post_and_wake_shares_claim_namespace_and_never_replays_uncertain() {
+        struct ResetHooks;
+        impl Drop for ResetHooks {
+            fn drop(&mut self) {
+                TEST_POST.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                TEST_WAKE.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+            }
+        }
+        let _reset = ResetHooks;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let db = dir.path().join("ledger");
+        let cloud = Cloud::open(
+            &db,
+            Config {
+                endpoint: Endpoint::new(
+                    "https://bridge.example",
+                    "https://chatgpt.com/connector_platform_oauth_redirect",
+                )
+                .unwrap(),
+                owner: "owner".into(),
+                client_id: "fixture".into(),
+                client_secret: "x".repeat(32),
+                key: [9; 32],
+                approve: Arc::new(|_| false),
+            },
+            Arc::new(OkTransport),
+        )
+        .unwrap();
+        cloud
+            .update(|l| {
+                l.grant(
+                    "access",
+                    "access",
+                    "events:read messages:reply agents:act",
+                    600_000,
+                    String::new(),
+                );
+                l.subs.insert(
+                    "sub_1".into(),
+                    Destination {
+                        generation: "gen1".into(),
+                        info: Subscription {
+                            id: "sub_1".into(),
+                            channel: "default".into(),
+                            expires_ms: now() + 600_000,
+                        },
+                        url: "https://receiver.example/hook".into(),
+                        key: vec![7; 32],
+                        verified: now(),
+                        previous: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        let policy = json!({
+            "owner": "owner",
+            "profiles": [{
+                "id": "hermes-desktop",
+                "channel": "default",
+                "workspace": dir.path(),
+                "program": exe,
+                "workspace_history": true,
+                "agent": {"launch": true, "list": true, "load": true, "history": true}
+            }]
+        });
+        let prompts = Arc::new(AtomicBool::new(true));
+        let chats = Arc::new(AtomicBool::new(true));
+        let posts = Arc::new(AtomicBool::new(true));
+        let host = cloud
+            .desktop_routes_with_wake(
+                policy.to_string().as_bytes(),
+                Arc::new(|| true),
+                prompts.clone(),
+                chats.clone(),
+                true,
+                posts.clone(),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap();
+
+        let post_calls = Arc::new(Mutex::new(0usize));
+        let wake_calls = Arc::new(Mutex::new(0usize));
+        let fail_post = Arc::new(AtomicBool::new(false));
+        let fail_wake = Arc::new(AtomicBool::new(false));
+        {
+            let calls = post_calls.clone();
+            let fail = fail_post.clone();
+            TEST_POST.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |_p, session, _req, _text| {
+                    *calls.lock().unwrap() += 1;
+                    if fail.swap(false, Ordering::SeqCst) {
+                        Err(a::Error::Timeout)
+                    } else {
+                        Ok(json!({
+                            "sessionId": session,
+                            "status": "stored",
+                            "turnStarted": false
+                        }))
+                    }
+                }));
+            });
+        }
+        {
+            let calls = wake_calls.clone();
+            let fail = fail_wake.clone();
+            TEST_WAKE.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |_p, session, _req, _text| {
+                    *calls.lock().unwrap() += 1;
+                    if fail.swap(false, Ordering::SeqCst) {
+                        Err(a::Error::Timeout)
+                    } else {
+                        Ok(json!({
+                            "sessionId": session,
+                            "status": "accepted"
+                        }))
+                    }
+                }));
+            });
+        }
+
+        let call = |cloud: &Cloud, name: &str, req: &str| {
+            action(
+                cloud,
+                "access",
+                &json!({
+                    "name": name,
+                    "arguments": {
+                        "profile": "hermes-desktop",
+                        "session": "s1",
+                        "request_id": req,
+                        "text": "hi"
+                    }
+                }),
+            )
+        };
+
+        // A passive post claim blocks wake, and a wake claim blocks passive post.
+        assert!(call(&cloud, "agent_post", "shared-post").is_ok());
+        assert_eq!(
+            call(&cloud, "agent_post_and_wake", "shared-post"),
+            Err(Error::Agent(a::Error::Duplicate))
+        );
+        assert!(call(&cloud, "agent_post_and_wake", "shared-wake").is_ok());
+        assert_eq!(
+            call(&cloud, "agent_post", "shared-wake"),
+            Err(Error::Agent(a::Error::Duplicate))
+        );
+        assert_eq!(*post_calls.lock().unwrap(), 1);
+        assert_eq!(*wake_calls.lock().unwrap(), 1);
+
+        // Uncertain writes retain the claim across both modes and are never replayed.
+        fail_wake.store(true, Ordering::SeqCst);
+        assert_eq!(
+            call(&cloud, "agent_post_and_wake", "uncertain-wake"),
+            Err(Error::Uncertain)
+        );
+        assert_eq!(
+            call(&cloud, "agent_post_and_wake", "uncertain-wake"),
+            Err(Error::Agent(a::Error::Duplicate))
+        );
+        assert_eq!(
+            call(&cloud, "agent_post", "uncertain-wake"),
+            Err(Error::Agent(a::Error::Duplicate))
+        );
+        fail_post.store(true, Ordering::SeqCst);
+        assert_eq!(
+            call(&cloud, "agent_post", "uncertain-post"),
+            Err(Error::Uncertain)
+        );
+        assert_eq!(
+            call(&cloud, "agent_post_and_wake", "uncertain-post"),
+            Err(Error::Agent(a::Error::Duplicate))
+        );
+        assert_eq!(
+            call(&cloud, "agent_post", "uncertain-post"),
+            Err(Error::Agent(a::Error::Duplicate))
+        );
+        assert_eq!(*post_calls.lock().unwrap(), 2);
+        assert_eq!(*wake_calls.lock().unwrap(), 2);
+
+        // Reopening the ledger preserves the shared claims for every mode.
+        drop(host);
+        drop(cloud);
+        let reopened = Cloud::open(
+            &db,
+            Config {
+                endpoint: Endpoint::new(
+                    "https://bridge.example",
+                    "https://chatgpt.com/connector_platform_oauth_redirect",
+                )
+                .unwrap(),
+                owner: "owner".into(),
+                client_id: "fixture".into(),
+                client_secret: "x".repeat(32),
+                key: [9; 32],
+                approve: Arc::new(|_| false),
+            },
+            Arc::new(OkTransport),
+        )
+        .unwrap();
+        let _host2 = reopened
+            .desktop_routes_with_wake(
+                policy.to_string().as_bytes(),
+                Arc::new(|| true),
+                prompts,
+                chats,
+                true,
+                posts,
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap();
+        for (name, req) in [
+            ("agent_post", "shared-post"),
+            ("agent_post_and_wake", "shared-post"),
+            ("agent_post", "shared-wake"),
+            ("agent_post_and_wake", "shared-wake"),
+            ("agent_post", "uncertain-wake"),
+            ("agent_post_and_wake", "uncertain-wake"),
+            ("agent_post", "uncertain-post"),
+            ("agent_post_and_wake", "uncertain-post"),
+        ] {
+            assert_eq!(
+                call(&reopened, name, req),
+                Err(Error::Agent(a::Error::Duplicate))
+            );
+        }
+        assert_eq!(*post_calls.lock().unwrap(), 2);
+        assert_eq!(*wake_calls.lock().unwrap(), 2);
     }
 }

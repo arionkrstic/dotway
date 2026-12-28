@@ -41,6 +41,7 @@ pub enum Action {
     Dot(bool),
     HermesChats(bool),
     HermesPosts(bool),
+    HermesWake(bool),
     HermesPrompts(bool),
     Files(bool),
     CheckFunnel,

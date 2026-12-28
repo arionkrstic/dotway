@@ -271,13 +271,14 @@ impl Agents for Local {
         let guard = lease.clone();
         let gate = Arc::new(move || guard.active());
         let host = cloud
-            .desktop_routes_with_posts(
+            .desktop_routes_with_wake(
                 &bytes,
                 gate,
                 lease.prompts.clone(),
                 lease.chats.clone(),
                 generated,
                 lease.posts.clone(),
+                lease.wake.clone(),
             )
             .map_err(|_| POLICY)?;
         let mut tickets = vec![];

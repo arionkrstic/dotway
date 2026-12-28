@@ -708,14 +708,29 @@ impl crate::view::Style {
                                 )
                             } else {
                                 col()
+                            })
+                            .child(if h.posts && h.prompts {
+                                self.settings_switch(
+                                    "desktop-wake",
+                                    "Dot can wake Hermes for reports",
+                                    h.wake,
+                                    |s, on| s.send(Action::HermesWake(on)),
+                                )
+                            } else {
+                                col()
                             }),
                     ),
             );
         }
-        if h.tasks_available && !h.custom {
-            panel = panel.child(
-                self.info("If you allow tasks, Dot can use local tools in new task sessions."),
-            );
+        if h.posts && !h.prompts && h.tasks_available {
+            panel = panel.child(self.info(
+                "To wake Hermes for reports, turn on “Dot can run and stop tasks” in Settings.",
+            ));
+        } else if h.posts && h.prompts {
+            panel =
+                panel.child(self.info(
+                    "Waking a chat starts a new turn with that chat’s tools and permissions.",
+                ));
         }
         panel
     }

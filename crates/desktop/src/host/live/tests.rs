@@ -24,6 +24,7 @@ fn legacy_identity_has_no_consent_and_preferences_round_trip() {
             dot: true,
             chats: false,
             posts: true,
+            wake: true,
             prompts: true,
             files: true,
         },
@@ -34,9 +35,11 @@ fn legacy_identity_has_no_consent_and_preferences_round_trip() {
     let choices = legacy["preferences"]["choices"].as_object_mut().unwrap();
     choices.remove("files");
     choices.remove("posts");
+    choices.remove("wake");
     let loaded: Identity = serde_json::from_value(legacy).unwrap();
     assert!(!loaded.preferences.as_ref().unwrap().choices.files);
     assert!(!loaded.preferences.as_ref().unwrap().choices.posts);
+    assert!(!loaded.preferences.as_ref().unwrap().choices.wake);
 }
 
 struct Echo;
@@ -346,6 +349,7 @@ async fn exercise(address: &str) {
     let lease = Lease {
         chats: Arc::default(),
         posts: Arc::default(),
+        wake: Arc::default(),
         prompts: Arc::default(),
         session: Arc::new(AtomicBool::new(true)),
         cancel: Arc::default(),

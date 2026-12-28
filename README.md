@@ -89,6 +89,8 @@ For **Hermes app chats**, also turn on **Session access → Read visible chats i
 
 To let Dot leave a report in an existing chat, also turn on **Dot can post reports to these chats**. It’s off by default. Reports appear as quoted external text in the chat history and may be included in future conversation context. Posting doesn’t start a turn or grant task access. Reopen the chat if it hasn’t refreshed.
 
+To let Dot ask Hermes to respond in the same chat, enable **Dot can run and stop tasks**, then **Session access → Dot can wake Hermes for reports**. This is off by default. A wake starts a model turn with the chat’s permissions and can use your model allowance. Ask Dot to use `agent_post_and_wake` instead of `agent_post` for that report. Turning off reports or tasks clears wake permission.
+
 For `hermes-desktop` or [another configured ACP agent](crates/cloud/README.md), ask Dot to list sessions with `agent_list`, read one with `agent_read`, or search with `agent_search` (literal text) or `agent_semantic_search` (local word associations). Follow `nextPage` with `page` for longer lists and reads. Supply `session` to narrow either search. Otherwise search checks up to 32 authorized sessions, subject to time and size limits. Check `truncated` before treating a miss as conclusive. Semantic ranking uses up to 512 passages, needs related words in the corpus and uses no external embedding service. ACP results depend on the peer's listing and replay support.
 
 In your chat with Dot, try:
