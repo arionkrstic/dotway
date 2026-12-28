@@ -29,11 +29,13 @@ impl Choices {
             Action::Permission(on) => self.local = *on,
             Action::Dot(on) => self.dot = *on,
             Action::HermesChats(on) => self.chats = *on,
+            Action::HermesPosts(on) => self.posts = *on,
             Action::HermesPrompts(on) => self.prompts = *on,
             Action::Files(on) => self.files = *on,
             _ => return false,
         }
         self.chats &= self.dot;
+        self.posts &= self.dot && self.chats;
         self.prompts &= self.dot;
         self.files &= self.dot || self.local;
         true
@@ -48,6 +50,7 @@ impl<B: Backend> Host<B> {
             Action::Permission(false)
                 | Action::Dot(false)
                 | Action::HermesChats(false)
+                | Action::HermesPosts(false)
                 | Action::HermesPrompts(false)
                 | Action::Files(false)
         ) && let Some(mut saved) = self.io.preferences().cloned()
@@ -115,6 +118,7 @@ impl<B: Backend> Host<B> {
             self.allowed = false;
             self.dot = false;
             self.chats = false;
+            self.posts = false;
             self.prompts = false;
             self.files = false;
             // An action queued against the old scope cannot grant the new one.
@@ -124,6 +128,7 @@ impl<B: Backend> Host<B> {
                 local: self.allowed,
                 dot: self.dot,
                 chats: self.chats,
+                posts: self.posts,
                 prompts: self.prompts,
                 files: self.files,
             };
@@ -155,6 +160,7 @@ impl<B: Backend> Host<B> {
         next.local &= available && subscribed;
         next.dot &= available && subscribed;
         next.chats = next.dot && next.chats && self.io.chats_available()?;
+        next.posts = next.chats && next.posts;
         next.prompts = next.dot && next.prompts && self.io.prompts_available()?;
 
         let active = next.local || next.dot;
@@ -169,6 +175,9 @@ impl<B: Backend> Host<B> {
         }
         if changed || next.chats != self.chats {
             self.io.set_chats(next.chats);
+        }
+        if changed || next.posts != self.posts {
+            self.io.set_posts(next.posts);
         }
         if changed || next.prompts != self.prompts {
             self.io.set_prompts(next.prompts);
@@ -186,6 +195,7 @@ impl<B: Backend> Host<B> {
         self.allowed = next.local;
         self.dot = next.dot;
         self.chats = next.chats;
+        self.posts = next.posts;
         self.prompts = next.prompts;
         self.files = next.files;
         Ok(())

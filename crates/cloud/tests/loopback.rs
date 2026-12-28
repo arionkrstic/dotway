@@ -92,12 +92,15 @@ async fn main() {
         cfg["profiles"].as_array_mut().unwrap().push(json!({"id":"hermes-desktop","workspace":tmp.path(),"program":python,"workspace_history":true,"agent":{"launch":true,"list":true,"load":true,"history":true}}));
     }
     let consent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let posts = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _host = c
-        .desktop_routes_with_consent(
+        .desktop_routes_with_posts(
             cfg.to_string().as_bytes(),
             Arc::new(|| true),
             consent.clone(),
             chats.clone(),
+            native,
+            posts.clone(),
         )
         .unwrap();
     let call = |name: &str, args: Value| {
@@ -194,6 +197,27 @@ async fn main() {
                 2
             );
         }
+        let report = json!({"profile":"hermes-desktop","session":"desktop","request_id":"report-1","text":"report Ω"});
+        assert!(call("agent_post", report.clone()).await["error"].is_object());
+        posts.store(true, SeqCst);
+        let receipt = call("agent_post", report.clone()).await;
+        assert_eq!(
+            receipt["result"]["structuredContent"],
+            json!({"sessionId":"desktop","status":"stored","turnStarted":false}),
+            "{receipt}"
+        );
+        assert_eq!(call("agent_post", report).await["error"]["code"], -32000);
+        let history = call(
+            "agent_read",
+            json!({"profile":"hermes-desktop","session":"desktop"}),
+        )
+        .await;
+        assert!(
+            history["result"]["structuredContent"]["chunks"][2]
+                .as_str()
+                .unwrap()
+                .ends_with("> report Ω")
+        );
         chats.store(false, SeqCst);
         assert!(call("agent_list", p).await["result"].is_null());
         println!("Hermes native MCP fixture passed");

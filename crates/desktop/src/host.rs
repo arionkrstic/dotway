@@ -58,6 +58,7 @@ trait Backend {
         Ok(false)
     }
     fn set_chats(&mut self, _on: bool) {}
+    fn set_posts(&mut self, _on: bool) {}
     fn set_prompts(&mut self, _on: bool) {}
     fn set_files(&mut self, _on: bool) {}
     fn enable(&mut self, route: Route, origin: Option<String>) -> Result<Registration, Fault>;
@@ -93,6 +94,8 @@ struct Choices {
     local: bool,
     dot: bool,
     chats: bool,
+    #[serde(default)]
+    posts: bool,
     prompts: bool,
     #[serde(default)]
     files: bool,
@@ -106,6 +109,7 @@ struct Host<B> {
     allowed: bool,
     dot: bool,
     chats: bool,
+    posts: bool,
     prompts: bool,
     files: bool,
     restart: bool,
@@ -122,6 +126,7 @@ impl<B: Backend> Host<B> {
             allowed: false,
             dot: false,
             chats: false,
+            posts: false,
             prompts: false,
             files: false,
             restart: false,
@@ -137,6 +142,7 @@ impl<B: Backend> Host<B> {
         self.allowed = false;
         self.dot = false;
         self.chats = false;
+        self.posts = false;
         self.prompts = false;
         self.files = false;
         self.reviewing = false;
@@ -301,6 +307,7 @@ pub trait Agents: Send + 'static {
 #[derive(Clone)]
 pub struct Lease {
     chats: Arc<AtomicBool>,
+    posts: Arc<AtomicBool>,
     prompts: Arc<AtomicBool>,
     session: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
@@ -520,6 +527,7 @@ impl Bridge for Service {
                     local: h.allowed,
                     dot: h.dot,
                     chats: h.chats,
+                    posts: h.posts,
                     prompts: h.prompts,
                     files: h.files,
                     inbound: h.io.agents_inbound(),
@@ -556,6 +564,7 @@ impl Bridge for Service {
                                 s.health.local = false;
                                 s.health.dot = false;
                                 s.health.chats = false;
+                                s.health.posts = false;
                                 s.health.prompts = false;
                                 s.health.files = false;
                                 s.health.authorized = false;

@@ -166,7 +166,7 @@ def main():
         return 1
 
 
-if __name__ == '__main__':
+if __name__ == '__main__' and len(sys.argv) == 1:
     # Hermes resolves even the 'default' root relative to HERMES_HOME.
     if os.environ.get('HERMES_HOME'):
         sys.exit(1)

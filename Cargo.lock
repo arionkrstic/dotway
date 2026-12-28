@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "dotway-agents"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "dotway-cloud"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "dotway-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "arboard",
  "axum",

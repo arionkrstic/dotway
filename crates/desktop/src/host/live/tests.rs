@@ -23,6 +23,7 @@ fn legacy_identity_has_no_consent_and_preferences_round_trip() {
             local: false,
             dot: true,
             chats: false,
+            posts: true,
             prompts: true,
             files: true,
         },
@@ -30,12 +31,12 @@ fn legacy_identity_has_no_consent_and_preferences_round_trip() {
     let loaded: Identity = serde_json::from_slice(&serde_json::to_vec(&id).unwrap()).unwrap();
     assert!(loaded.preferences == id.preferences);
     let mut legacy = serde_json::to_value(&id).unwrap();
-    legacy["preferences"]["choices"]
-        .as_object_mut()
-        .unwrap()
-        .remove("files");
+    let choices = legacy["preferences"]["choices"].as_object_mut().unwrap();
+    choices.remove("files");
+    choices.remove("posts");
     let loaded: Identity = serde_json::from_value(legacy).unwrap();
     assert!(!loaded.preferences.as_ref().unwrap().choices.files);
+    assert!(!loaded.preferences.as_ref().unwrap().choices.posts);
 }
 
 struct Echo;
@@ -344,6 +345,7 @@ async fn exercise(address: &str) {
         super::super::local::Local::new(dir.path().to_owned(), move |_| Ok(copy.clone()));
     let lease = Lease {
         chats: Arc::default(),
+        posts: Arc::default(),
         prompts: Arc::default(),
         session: Arc::new(AtomicBool::new(true)),
         cancel: Arc::default(),

@@ -59,6 +59,7 @@ struct Profile {
     subscription: Option<String>,
     gate: Arc<dyn Fn() -> bool + Send + Sync>,
     prompts: Option<Arc<AtomicBool>>,
+    posts: Option<Arc<AtomicBool>>,
     native: bool,
     desktop: bool,
     policy: Policy,
@@ -125,6 +126,18 @@ impl Profile {
                 "agent_send" => tasks && p.send,
                 "agent_result" => tasks && p.send,
                 "agent_cancel" => tasks && p.cancel && p.send,
+                "agent_post" => {
+                    self.native
+                        && self.policy.id == "hermes-desktop"
+                        && p.list
+                        && p.load
+                        && p.history
+                        && self.policy.workspace_history == Some(true)
+                        && self
+                            .posts
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                }
                 _ => false,
             }
     }
@@ -197,6 +210,7 @@ impl Cloud {
             Arc::new(|| true),
             None,
             None,
+            None,
         )
     }
     pub fn desktop_routes(
@@ -204,7 +218,7 @@ impl Cloud {
         policy: &[u8],
         gate: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Host> {
-        self.attach(policy, true, gate, None, None)
+        self.attach(policy, true, gate, None, None, None)
     }
     /// Apply task consent without enabling a native history reader.
     pub fn desktop_routes_with_prompts(
@@ -213,7 +227,7 @@ impl Cloud {
         gate: Arc<dyn Fn() -> bool + Send + Sync>,
         consent: Arc<AtomicBool>,
     ) -> Result<Host> {
-        self.attach(policy, true, gate, Some(consent), None)
+        self.attach(policy, true, gate, Some(consent), None, None)
     }
     pub fn desktop_routes_with_consent(
         &self,
@@ -240,6 +254,26 @@ impl Cloud {
             gate,
             Some(prompts),
             native_hermes.then_some(chats),
+            None,
+        )
+    }
+    /// Attach desktop policies with explicit native passive post consent.
+    pub fn desktop_routes_with_posts(
+        &self,
+        policy: &[u8],
+        gate: Arc<dyn Fn() -> bool + Send + Sync>,
+        prompts: Arc<AtomicBool>,
+        chats: Arc<AtomicBool>,
+        native_hermes: bool,
+        posts: Arc<AtomicBool>,
+    ) -> Result<Host> {
+        self.attach(
+            policy,
+            true,
+            gate,
+            Some(prompts),
+            native_hermes.then_some(chats),
+            native_hermes.then_some(posts),
         )
     }
     fn attach(
@@ -249,6 +283,7 @@ impl Cloud {
         gate: Arc<dyn Fn() -> bool + Send + Sync>,
         prompt_consent: Option<Arc<AtomicBool>>,
         chat_consent: Option<Arc<AtomicBool>>,
+        post_consent: Option<Arc<AtomicBool>>,
     ) -> Result<Host> {
         let file: File = serde_json::from_slice(policy).map_err(|_| Error::Invalid)?;
         if file.owner != self.0.config.owner {
@@ -309,6 +344,7 @@ impl Cloud {
                     subscription: subscription.clone(),
                     gate: profile_gate,
                     prompts: prompt_consent.clone(),
+                    posts: post_consent.clone().filter(|_| native),
                     native,
                     desktop,
                     policy,
@@ -409,7 +445,7 @@ impl a::Ledger for Claims {
             })
     }
 }
-const ACTIONS: [(&str, &str, &[&str]); 12] = [
+const ACTIONS: [(&str, &str, &[&str]); 13] = [
     (
         "agent_capabilities",
         "Check negotiated actions for an approved ACP adapter or native reader. Does not create a session or send a prompt.",
@@ -469,6 +505,11 @@ const ACTIONS: [(&str, &str, &[&str]); 12] = [
         "agent_cancel",
         "Request cancellation of the matching active prompt.",
         &["session", "request"],
+    ),
+    (
+        "agent_post",
+        "Post a labeled external report to an exact existing hermes-desktop chat without starting a turn. Use a unique request_id. Never resend an uncertain post.",
+        &["session", "request_id", "text"],
     ),
 ];
 pub(super) fn catalog(result: &mut Value) -> Result<()> {
@@ -1062,6 +1103,8 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             s.trim().is_empty() || s.len() > 256
         } else if *k == "text" {
             s.trim().is_empty() || s.len() > 65536
+        } else if *k == "request_id" {
+            !valid(s) || s.len() > 128
         } else {
             !valid(s)
         };
@@ -1120,7 +1163,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
         && !(workspace_history
             && matches!(
                 name,
-                "agent_read" | "agent_search" | "agent_semantic_search"
+                "agent_read" | "agent_search" | "agent_semantic_search" | "agent_post"
             ))
     {
         return Err(Error::Agent(a::Error::Denied));
@@ -1133,11 +1176,34 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
             .map(|a| a.0)
             .collect();
         if name == "agent_capabilities" {
-            json!({"profile":id,"protocol":"hermes-desktop","actions":actions,"readOnly":true,
-                "sessionList":p.allows("agent_list"),"sessionLoad":p.allows("agent_read"),"workspaceHistory":workspace_history})
+            json!({"profile":id,"protocol":"hermes-desktop","actions":actions,"readOnly":!p.allows("agent_post"),
+                "passivePost":p.allows("agent_post"),"sessionList":p.allows("agent_list"),"sessionLoad":p.allows("agent_read"),"workspaceHistory":workspace_history})
         } else {
             json!({"profile":id,"actions":actions,"workspaceHistory":workspace_history,"approvedSessionCount":(p.policy.agent.list && !workspace_history).then_some(sessions.len())})
         }
+    } else if p.native && name == "agent_post" {
+        let _guard = p
+            .client
+            .try_lock()
+            .map_err(|_| Error::Agent(a::Error::Busy))?;
+        let request_id = args["request_id"].as_str().ok_or(Error::Invalid)?;
+        let text = args["text"].as_str().ok_or(Error::Invalid)?;
+        let claim = hash(&json!([id, "post", session, request_id]).to_string());
+        c.update(|l| {
+            check(l)?;
+            if l.closed.contains(&Session {
+                owner: p.binding.owner.clone(),
+                agent: id.to_owned(),
+                session: session.to_owned(),
+            }) {
+                return Err(Error::Agent(a::Error::Denied));
+            }
+            if !l.routing.claims.insert(claim) {
+                return Err(Error::Agent(a::Error::Duplicate));
+            }
+            Ok(())
+        })?;
+        deliver_native_post(p, session, request_id, text).map_err(|_| Error::Uncertain)?
     } else if p.native {
         let _guard = p
             .client
@@ -1400,6 +1466,31 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
     }
     content.insert(0, json!({"type":"text","text":data.to_string()}));
     Ok(json!({"content":content,"structuredContent":data,"isError":false}))
+}
+
+#[cfg(test)]
+type PostHook = Box<dyn FnMut(&Profile, &str, &str, &str) -> a::Result<Value>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_POST: std::cell::RefCell<Option<PostHook>> = const { std::cell::RefCell::new(None) };
+}
+
+fn deliver_native_post(
+    p: &Profile,
+    session: &str,
+    request_id: &str,
+    text: &str,
+) -> a::Result<Value> {
+    #[cfg(test)]
+    if let Some(res) = TEST_POST.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .map(|f| f(p, session, request_id, text))
+    }) {
+        return res;
+    }
+    native::post(p, session, request_id, text)
 }
 
 #[cfg(test)]
@@ -1846,5 +1937,238 @@ mod tests {
             ),
             Err(Error::Agent(a::Error::Stale))
         );
+    }
+
+    #[test]
+    fn agent_post_enforces_gates_dedup_before_delivery_and_no_retry_uncertain_writes() {
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                TEST_POST.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+            }
+        }
+        let _reset = ResetHook;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let db = dir.path().join("ledger");
+        let cloud = Cloud::open(
+            &db,
+            Config {
+                endpoint: Endpoint::new(
+                    "https://bridge.example",
+                    "https://chatgpt.com/connector_platform_oauth_redirect",
+                )
+                .unwrap(),
+                owner: "owner".into(),
+                client_id: "fixture".into(),
+                client_secret: "x".repeat(32),
+                key: [9; 32],
+                approve: Arc::new(|_| false),
+            },
+            Arc::new(OkTransport),
+        )
+        .unwrap();
+        cloud
+            .update(|l| {
+                l.grant(
+                    "access",
+                    "access",
+                    "events:read messages:reply agents:act",
+                    600_000,
+                    String::new(),
+                );
+                l.subs.insert(
+                    "sub_1".into(),
+                    Destination {
+                        generation: "gen1".into(),
+                        info: Subscription {
+                            id: "sub_1".into(),
+                            channel: "default".into(),
+                            expires_ms: now() + 600_000,
+                        },
+                        url: "https://receiver.example/hook".into(),
+                        key: vec![7; 32],
+                        verified: now(),
+                        previous: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        let policy = json!({
+            "owner": "owner",
+            "profiles": [
+                {
+                    "id": "hermes-desktop",
+                    "channel": "default",
+                    "workspace": dir.path(),
+                    "program": exe,
+                    "workspace_history": true,
+                    "agent": {"launch": true, "list": true, "load": true, "history": true}
+                },
+                {
+                    "id": "hermes",
+                    "channel": "default",
+                    "workspace": dir.path(),
+                    "program": exe,
+                    "workspace_history": true,
+                    "agent": {"launch": true, "list": true, "load": true, "history": true}
+                }
+            ]
+        });
+        let prompts = Arc::new(AtomicBool::new(false));
+        let chats = Arc::new(AtomicBool::new(true));
+        let posts = Arc::new(AtomicBool::new(true));
+        let host = cloud
+            .desktop_routes_with_posts(
+                policy.to_string().as_bytes(),
+                Arc::new(|| true),
+                prompts.clone(),
+                chats.clone(),
+                true,
+                posts.clone(),
+            )
+            .unwrap();
+
+        let calls = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+        let fail_next = Arc::new(AtomicBool::new(false));
+        {
+            let calls = calls.clone();
+            let fail_next = fail_next.clone();
+            TEST_POST.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |p, session, req, text| {
+                    assert_eq!(p.policy.id, "hermes-desktop");
+                    calls.lock().unwrap().push((
+                        session.to_owned(),
+                        req.to_owned(),
+                        text.to_owned(),
+                    ));
+                    if fail_next.swap(false, Ordering::SeqCst) {
+                        Err(a::Error::Timeout)
+                    } else {
+                        Ok(json!({
+                            "sessionId": session,
+                            "status": "stored",
+                            "turnStarted": false
+                        }))
+                    }
+                }));
+            });
+        }
+
+        let post = |cloud: &Cloud, profile: &str, session: &str, req: &str, text: &str| {
+            action(
+                cloud,
+                "access",
+                &json!({
+                    "name": "agent_post",
+                    "arguments": {
+                        "profile": profile,
+                        "session": session,
+                        "request_id": req,
+                        "text": text
+                    }
+                }),
+            )
+        };
+
+        // Denied gates and non-hermes-desktop profiles never reach native::post or claim.
+        assert_eq!(
+            post(&cloud, "hermes", "s1", "r1", "hi"),
+            Err(Error::Agent(a::Error::Denied))
+        );
+        posts.store(false, Ordering::SeqCst);
+        assert_eq!(
+            post(&cloud, "hermes-desktop", "s1", "r1", "hi"),
+            Err(Error::Agent(a::Error::Denied))
+        );
+        posts.store(true, Ordering::SeqCst);
+        chats.store(false, Ordering::SeqCst);
+        assert_eq!(
+            post(&cloud, "hermes-desktop", "s1", "r1", "hi"),
+            Err(Error::Denied)
+        );
+        chats.store(true, Ordering::SeqCst);
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Successful delivery returns passive receipt even when prompts=false.
+        assert!(!prompts.load(Ordering::SeqCst));
+        let ok = post(&cloud, "hermes-desktop", "s1", "r1", "hello").unwrap();
+        assert_eq!(
+            ok["structuredContent"],
+            json!({"sessionId": "s1", "status": "stored", "turnStarted": false})
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        // Retry with same or mutated text is deduplicated before delivery.
+        assert_eq!(
+            post(&cloud, "hermes-desktop", "s1", "r1", "hello"),
+            Err(Error::Agent(a::Error::Duplicate))
+        );
+        assert_eq!(
+            post(&cloud, "hermes-desktop", "s1", "r1", "changed"),
+            Err(Error::Agent(a::Error::Duplicate))
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        // Uncertain write claims before delivery and refuses retry.
+        fail_next.store(true, Ordering::SeqCst);
+        assert_eq!(
+            post(&cloud, "hermes-desktop", "s1", "r-uncertain", "first"),
+            Err(Error::Uncertain)
+        );
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(
+            post(&cloud, "hermes-desktop", "s1", "r-uncertain", "first"),
+            Err(Error::Agent(a::Error::Duplicate))
+        );
+        assert_eq!(calls.lock().unwrap().len(), 2);
+
+        // Reopening the ledger must not allow a second dispatch.
+        drop(host);
+        drop(cloud);
+        let reopened = Cloud::open(
+            &db,
+            Config {
+                endpoint: Endpoint::new(
+                    "https://bridge.example",
+                    "https://chatgpt.com/connector_platform_oauth_redirect",
+                )
+                .unwrap(),
+                owner: "owner".into(),
+                client_id: "fixture".into(),
+                client_secret: "x".repeat(32),
+                key: [9; 32],
+                approve: Arc::new(|_| false),
+            },
+            Arc::new(OkTransport),
+        )
+        .unwrap();
+        let _host2 = reopened
+            .desktop_routes_with_posts(
+                policy.to_string().as_bytes(),
+                Arc::new(|| true),
+                prompts,
+                chats,
+                true,
+                posts,
+            )
+            .unwrap();
+        for req in ["r1", "r-uncertain"] {
+            assert_eq!(
+                post(&reopened, "hermes-desktop", "s1", req, "again"),
+                Err(Error::Agent(a::Error::Duplicate))
+            );
+        }
+        _host2.revoke("hermes-desktop").unwrap();
+        assert_eq!(
+            post(&reopened, "hermes-desktop", "s1", "r-new", "blocked"),
+            Err(Error::Denied)
+        );
+        assert_eq!(calls.lock().unwrap().len(), 2);
     }
 }

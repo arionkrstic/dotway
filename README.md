@@ -87,6 +87,8 @@ This direction is optional. The previous example doesn't require it. With the He
 
 For **Hermes app chats**, also turn on **Session access → Read visible chats in the default profile**. This separate, read-only permission allows `hermes-desktop` to read visible top-level Desktop and web GUI chats across workspaces in the default profile. It uses the installed Hermes environment's read-only persistence API. It excludes other profiles, CLI and ACP sessions, archived or hidden chats and delegated children. This requires a compatible Hermes virtual environment.
 
+To let Dot leave a report in an existing chat, also turn on **Dot can post reports to these chats**. It’s off by default. Reports appear as quoted external text in the chat history and may be included in future conversation context. Posting doesn’t start a turn or grant task access. Reopen the chat if it hasn’t refreshed.
+
 For `hermes-desktop` or [another configured ACP agent](crates/cloud/README.md), ask Dot to list sessions with `agent_list`, read one with `agent_read`, or search with `agent_search` (literal text) or `agent_semantic_search` (local word associations). Follow `nextPage` with `page` for longer lists and reads. Supply `session` to narrow either search. Otherwise search checks up to 32 authorized sessions, subject to time and size limits. Check `truncated` before treating a miss as conclusive. Semantic ranking uses up to 512 passages, needs related words in the corpus and uses no external embedding service. ACP results depend on the peer's listing and replay support.
 
 In your chat with Dot, try:

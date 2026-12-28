@@ -311,6 +311,10 @@ impl Cloud {
             }
             Err(Error::Storage) => fail(-32603, "Storage unavailable"),
             Err(Error::Denied) => Err(Error::Denied),
+            Err(Error::Uncertain) if name == "agent_post" => fail(
+                -32000,
+                "Could not confirm delivery. Check the chat before taking further action. Do not resend.",
+            ),
             Err(Error::Conflict) if method == "tools/call" && !agent => fail(
                 -32000,
                 if name == "send_to_app" {
@@ -322,6 +326,10 @@ impl Cloud {
                 },
             ),
             Err(Error::Conflict) => fail(-32000, "Request closed or idempotency conflict"),
+            Err(Error::Invalid) if method == "tools/call" && name == "agent_post" => fail(
+                -32602,
+                "Provide profile, session, request_id (1–128 bytes), and nonblank text (up to 65536 bytes).",
+            ),
             Err(Error::Invalid) if method == "tools/call" && !agent => fail(
                 -32602,
                 match name {
@@ -513,5 +521,53 @@ mod tests {
             .unwrap();
         assert_eq!(missing_routes["error"]["code"], -32019);
         assert!(!missing_routes.to_string().contains("c2VjcmV0"));
+    }
+
+    #[test]
+    fn agent_post_schema_scope_and_non_echoing_errors() {
+        let wrong_scope = fixture("messages:reply");
+        let list = wrong_scope
+            .rpc("fixture", request("tools/list", json!({})))
+            .unwrap()
+            .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let post_schema = tools
+            .iter()
+            .find(|t| t["name"] == "agent_post")
+            .expect("agent_post schema must exist");
+        assert_eq!(
+            post_schema["inputSchema"]["required"],
+            json!(["profile", "session", "request_id", "text"])
+        );
+        assert_eq!(post_schema["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            post_schema["securitySchemes"],
+            json!([{"type": "oauth2", "scopes": ["agents:act"]}])
+        );
+
+        assert_eq!(
+            wrong_scope.rpc(
+                "fixture",
+                request(
+                    "tools/call",
+                    json!({"name":"agent_post","arguments":{"profile":"hermes-desktop","session":"s1","request_id":"r1","text":"secret-body"}})
+                )
+            ),
+            Err(Error::Denied)
+        );
+
+        let ok_scope = fixture("agents:act");
+        let missing_routes = ok_scope
+            .rpc(
+                "fixture",
+                request(
+                    "tools/call",
+                    json!({"name":"agent_post","arguments":{"profile":"hermes-desktop","session":"s1","request_id":"r1","text":"secret-body"}})
+                )
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(missing_routes["error"]["code"], -32019);
+        assert!(!missing_routes.to_string().contains("secret-body"));
     }
 }

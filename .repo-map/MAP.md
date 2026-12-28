@@ -2,10 +2,10 @@
 
 Search `.repo-map/symbols.txt` for a name or path. Rows are path:line kind name; a dash means path only. Verify against source.
 
-70 files, 60 parsed. Directory samples:
+71 files, 61 parsed. Directory samples:
 
 - crates/desktop/src/ (19): catalog.rs, clipboard.rs, host.rs, live.rs
-- crates/cloud/src/ (14): dotway-stdio.rs, files.rs, staging.rs, http.rs
+- crates/cloud/src/ (15): dotway-stdio.rs, files.rs, staging.rs, http.rs
 - crates/cloud/tests/ (8): attachments.rs, bridge.rs, mod.rs, hermes_acp.rs
 - tools/ (8): deb.py, dmg.py, package.py, sign_update.py
 - crates/agents/src/ (4): attachment.rs, client.rs, lib.rs, server.rs

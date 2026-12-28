@@ -103,7 +103,43 @@ pub(super) fn action(
     Ok(result)
 }
 
+pub(super) fn post(
+    p: &super::Profile,
+    session: &str,
+    request_id: &str,
+    text: &str,
+) -> Result<Value> {
+    if !super::valid(session)
+        || !super::valid(request_id)
+        || text.trim().is_empty()
+        || text.len() > 65536
+    {
+        return Err(Error::Invalid);
+    }
+    let receipt = invoke(
+        p.policy.program.as_deref().ok_or(Error::Denied)?,
+        &p.policy.workspace,
+        json!({"session":session,"request_id":request_id,"text":text}),
+        &p.stop,
+        true,
+    )?;
+    if receipt != json!([session, "stored"]) {
+        return Err(Error::Remote);
+    }
+    Ok(json!({"sessionId":session,"status":"stored","turnStarted":false}))
+}
+
 fn request(python: &Path, workspace: &Path, input: Value, stop: &AtomicBool) -> Result<Value> {
+    invoke(python, workspace, input, stop, false)
+}
+
+fn invoke(
+    python: &Path,
+    workspace: &Path,
+    input: Value,
+    stop: &AtomicBool,
+    posting: bool,
+) -> Result<Value> {
     let deadline = Instant::now() + TIMEOUT;
     let check = || {
         if stop.load(Ordering::Acquire) {
@@ -152,8 +188,20 @@ fn request(python: &Path, workspace: &Path, input: Value, stop: &AtomicBool) -> 
         }
     }
     check()?;
+    command.args(["-I", "-B", "-c"]);
+    if posting {
+        command.args([
+            concat!(
+                include_str!("hermes_reader.py"),
+                "\n",
+                include_str!("hermes_poster.py")
+            ),
+            "post",
+        ]);
+    } else {
+        command.arg(include_str!("hermes_reader.py"));
+    }
     let mut child = command
-        .args(["-I", "-B", "-c", include_str!("hermes_reader.py")])
         .current_dir(workspace)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

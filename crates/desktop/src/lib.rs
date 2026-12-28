@@ -40,6 +40,7 @@ pub enum Action {
     Reset,
     Dot(bool),
     HermesChats(bool),
+    HermesPosts(bool),
     HermesPrompts(bool),
     Files(bool),
     CheckFunnel,

@@ -644,7 +644,17 @@ impl crate::view::Style {
                                 "Read visible chats in the default profile",
                                 h.chats,
                                 |s, on| s.send(Action::HermesChats(on)),
-                            )),
+                            ))
+                            .child(if h.chats {
+                                self.settings_switch(
+                                    "desktop-posts",
+                                    "Dot can post reports to these chats",
+                                    h.posts,
+                                    |s, on| s.send(Action::HermesPosts(on)),
+                                )
+                            } else {
+                                col()
+                            }),
                     ),
             );
         }

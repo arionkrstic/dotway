@@ -670,6 +670,11 @@ impl Backend for Live {
             lease.chats.store(on, SeqCst);
         }
     }
+    fn set_posts(&mut self, on: bool) {
+        if let Some(lease) = &self.lease {
+            lease.posts.store(on, SeqCst);
+        }
+    }
     fn set_files(&mut self, on: bool) {
         if let Some(cloud) = &self.cloud {
             cloud.set_file_access(on && self.lease.is_some());
@@ -794,6 +799,7 @@ impl Backend for Live {
         if let Some(old) = self.lease.take() {
             old.session.store(false, SeqCst);
             old.chats.store(false, SeqCst);
+            old.posts.store(false, SeqCst);
             old.prompts.store(false, SeqCst);
             if let Some(a) = &mut self.agents {
                 a.stop();
@@ -805,6 +811,7 @@ impl Backend for Live {
         {
             let lease = Lease {
                 chats: Arc::default(),
+                posts: Arc::default(),
                 prompts: Arc::default(),
                 session: Arc::new(AtomicBool::new(true)),
                 cancel: self.cancel.clone(),

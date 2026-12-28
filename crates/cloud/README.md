@@ -133,7 +133,13 @@ and supply an explicit `sessions` list.
 
 Call `agent_profiles` first. If no profiles are available, follow `nextStep`;
 don't infer there are no chats. For ordinary default Hermes Desktop chats,
-check `hermesDesktop` and use the separate read-only `hermes-desktop` profile.
+check `hermesDesktop` and use the separate `hermes-desktop` profile.
+It’s read-only unless `agent_capabilities` reports `passivePost: true`.
+With that permission and `agents:act`, call `agent_post` with profile
+`hermes-desktop`, the exact listed `session`, a unique `request_id` (up to
+128 bytes) and `text` (up to 65536 UTF-8 bytes). A `stored` receipt confirms
+history readback, not a screen refresh or a reply. Never resend an uncertain
+post. Check the chat instead. This tool does not run the agent.
 `hermes-acp` lists ACP sessions, not the full Desktop catalog. For cross-chat
 `agent_search` and `agent_semantic_search`, pass the returned `nextPage` as
 `page` with the same query until absent. Pages are independently ranked and
