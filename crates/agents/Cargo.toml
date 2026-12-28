@@ -1,6 +1,6 @@
 [package]
 name = "dotway-agents"
-version = "0.2.2"
+version = "0.2.2+b"
 edition = "2021"
 publish = false
 

@@ -109,7 +109,8 @@ def installer(system, folder, dist, name):
         raise ValueError('Expected a Windows x64 build')
     default = Path(os.environ.get('ProgramFiles(x86)', 'C:/Program Files (x86)')) / 'Inno Setup 6/ISCC.exe'
     compiler = os.environ.get('ISCC') or shutil.which('ISCC.exe') or default
-    subprocess.run([compiler, '/Q', f'/DPayload={folder}', f'/DAppVersion={VERSION}',
+    windows_version = '0.2.2b' if VERSION == '0.2.2+b' else VERSION
+    subprocess.run([compiler, '/Q', f'/DPayload={folder}', f'/DAppVersion={windows_version}',
                     f'/O{dist}', f'/F{name}-Setup', ROOT / 'tools/setup.iss'], check=True)
     return dist / f'{name}-Setup.exe'
 

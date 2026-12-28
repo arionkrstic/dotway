@@ -288,6 +288,9 @@ fn native_install_outcome(
 fn display_version(raw: &str) -> String {
     let trimmed = raw.trim();
     let normalized = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    if normalized == "0.2.2+b" {
+        return "v0.2.2b".into();
+    }
     if let Ok(parsed) = semver::Version::parse(normalized)
         && parsed.patch == 0
         && parsed.pre.is_empty()
@@ -1095,6 +1098,7 @@ mod tests {
             ("0.1.0", "v0.1"),
             ("2.3.0", "v2.3"),
             ("1.2.3", "v1.2.3"),
+            ("0.2.2+b", "v0.2.2b"),
             ("1.0.0-beta.1", "v1.0.0-beta.1"),
             ("1.0.0+build.5", "v1.0.0+build.5"),
             ("v1.0.0", "v1.0"),

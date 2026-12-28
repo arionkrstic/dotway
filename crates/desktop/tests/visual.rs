@@ -520,7 +520,9 @@ fn render_onboarding() {
                 let raw = env!("CARGO_PKG_VERSION").trim();
                 let normalized = raw.strip_prefix('v').unwrap_or(raw);
                 let parts: Vec<&str> = normalized.split('.').collect();
-                if parts.len() == 3
+                if normalized == "0.2.2+b" {
+                    "v0.2.2b".to_owned()
+                } else if parts.len() == 3
                     && parts[2] == "0"
                     && !normalized.contains('-')
                     && !normalized.contains('+')
