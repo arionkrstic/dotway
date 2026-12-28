@@ -24,10 +24,18 @@ fn legacy_identity_has_no_consent_and_preferences_round_trip() {
             dot: true,
             chats: false,
             prompts: true,
+            files: true,
         },
     });
     let loaded: Identity = serde_json::from_slice(&serde_json::to_vec(&id).unwrap()).unwrap();
     assert!(loaded.preferences == id.preferences);
+    let mut legacy = serde_json::to_value(&id).unwrap();
+    legacy["preferences"]["choices"]
+        .as_object_mut()
+        .unwrap()
+        .remove("files");
+    let loaded: Identity = serde_json::from_value(legacy).unwrap();
+    assert!(!loaded.preferences.as_ref().unwrap().choices.files);
 }
 
 struct Echo;

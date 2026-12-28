@@ -361,13 +361,50 @@ impl a::Dot for Local {
             .map_err(|_| a::Error::Stale)
     }
     fn message(&self, s: &a::Scope, key: &str, text: &str) -> a::Result<String> {
-        if !self.p.policy.dot.send {
+        self.message_with_files(s, key, text, &[])
+            .map(|(text, _)| text)
+    }
+    fn files_enabled(&self) -> bool {
+        !self.stopped() && self.cloud.file_access_enabled()
+    }
+    fn reply_files(&self, s: &a::Scope, key: &str) -> a::Result<Vec<Attachment>> {
+        if !self.p.policy.dot.history {
+            return Err(a::Error::Denied);
+        }
+        self.cloud
+            .update(|l| {
+                self.check(l, s)?;
+                if !self.files_enabled() {
+                    return Err(Error::Denied);
+                }
+                let session = self.session(s);
+                let e = l
+                    .entries
+                    .iter()
+                    .find(|e| e.session == session && e.key == key)
+                    .ok_or(Error::Denied)?;
+                Ok(l.live_exchange(e)
+                    .map(|x| x.reply.clone())
+                    .unwrap_or_default())
+            })
+            .map_err(|_| a::Error::Denied)
+    }
+    fn message_with_files(
+        &self,
+        s: &a::Scope,
+        key: &str,
+        text: &str,
+        files: &[Attachment],
+    ) -> a::Result<(String, Vec<Attachment>)> {
+        if !self.p.policy.dot.send || (!files.is_empty() && !self.files_enabled()) {
             return Err(a::Error::Denied);
         }
         let channel = self.p.policy.channel.as_deref().ok_or(a::Error::Denied)?;
         let receipt = self
             .cloud
-            .dispatch_checked(&self.session(s), key, channel, text, |l| self.check(l, s))
+            .dispatch_checked(&self.session(s), key, channel, text, Some(files), |l| {
+                self.check(l, s)
+            })
             .map_err(|_| a::Error::Remote)?;
         let end = Instant::now() + Duration::from_secs(60);
         loop {
@@ -381,7 +418,22 @@ impl a::Dot for Local {
                             i.message.kind == Kind::Final
                                 && i.message.request_id.as_ref() == Some(&receipt.request_id)
                         })
-                        .map(|i| i.message.text.clone()))
+                        .map(|i| {
+                            let files = if self.files_enabled() {
+                                l.entries
+                                    .iter()
+                                    .find(|e| {
+                                        e.receipt.request_id == receipt.request_id
+                                            && e.session == self.session(s)
+                                    })
+                                    .and_then(|e| l.live_exchange(e))
+                                    .map(|x| x.reply.clone())
+                                    .unwrap_or_default()
+                            } else {
+                                vec![]
+                            };
+                            (i.message.text.clone(), files)
+                        }))
                 })
                 .map_err(|_| a::Error::Denied)?;
             if let Some(reply) = reply {

@@ -20,6 +20,7 @@ pub(crate) struct Health {
     pub dot: bool,
     pub chats: bool,
     pub prompts: bool,
+    pub files: bool,
     pub inbound: bool,
     pub has_reader: bool,
     pub agent_grant: bool,

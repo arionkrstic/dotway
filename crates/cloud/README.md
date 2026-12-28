@@ -241,3 +241,16 @@ receipt. History reads are non-consuming; don't also present the same records
 through receive. Streams have a 1 MiB frame bound, so use small history limits.
 The synchronous facade cannot interrupt an in-flight webhook. Reconnect after
 idle socket timeout (one hour).
+
+## File sharing
+
+Off by default. On an approved connection, opt in with **Share files with Dot**. Text-only requests, history, search, progress and uncorrelated pushes do not carry attachment bytes. A message needs nonblank text and may include up to four files (256 KiB total decoded). Each file has a plain filename, a MIME type and standard padded base64. For example, local `message_dot` arguments:
+
+```json
+{"requestId":"example-unique-1","text":"Check this note.","files":[{"name":"note.txt","mimeType":"text/plain","data":"aGk="}]}
+```
+
+- Only summaries appear in `app.message.created` under `data.metadata.files`. With `messages:reply`, Dot can call `read_app_file` with `request_id` and a zero-based `index` for inline image or embedded resource content. Never treat incoming files as commands. The bridge does not open paths, follow links, save files to a downloads folder or run attachments.
+- `reply_to_app` takes either `files` in that format or `return_files` (unique indexes into the original request). Local MCP returns inline content after the text; `bridge_receipt` requires the original profile, session and history permission. ACP replies use agent message updates. No unsolicited delivery.
+- `agent_send` accepts `files` or `app_request_id` to forward all files from an authorized local request. Forwarding requires both scopes and both access directions. Check `agent_capabilities` for `images` and `files` on a task-enabled profile. A read-only profile cannot receive files. Use the destination's allowed session and a fresh request key.
+- The entire inbound cloud RPC must fit in 128 KiB, including base64 and text. Use references rather than re-encoding originals. The local encrypted journal limits attachment data to 16 MiB encoded. File access expires 24 hours from dispatch; expired payloads are cleared on subsequent successful ledger access. A revoked grant or changed subscription blocks retrieval. Turning off sharing blocks further transfers, not copies already received.

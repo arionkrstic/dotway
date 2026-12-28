@@ -71,6 +71,16 @@ Turn on **Local agents can access Dot** in Settings. Choose **+ Connect another 
 
 To let Dot use sessions in the other direction, review **Session access**. The switches apply to all approved agents within their allowed workspaces. History, replay and task support depend on the adapter. See [supported adapters](crates/desktop/README.md#supported-adapters).
 
+### Share files and images
+
+Open **Settings → Agent permissions** and turn on **Share files with Dot**. This is off by default. Reconnect ACP clients after turning it on so they can detect file support. In a connected local agent, try:
+
+> Send Dot the attached PNG with `message_dot`. Ask Dot to describe the image and send the same file back with its reply. Use only this attachment.
+
+Dot can call `read_app_file` on the original request, then `reply_to_app` with `return_files: [0]` or new inline files. For a task in another approved ACP agent, check `agent_capabilities` first. Sharing does not grant task access. The recipient must support the content type. A client that only displays text may not show attachments.
+
+Up to four files per message, 256 KiB combined. Dot’s tool calls must fit in 128 KiB including text and base64, so keep new files sent by Dot small. [File formats and limits](crates/cloud/README.md#file-sharing).
+
 ### Dot → Hermes
 
 This direction is optional. The previous example doesn't require it. With the Hermes gateway running and the Hermes ACP launcher installed, open **Settings** after subscribing. Turn on **Dot can read and create sessions** only if you're comfortable sharing the sessions described below. Agent actions also require the `agents:act` OAuth permission.

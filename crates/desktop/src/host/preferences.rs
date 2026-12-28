@@ -30,10 +30,12 @@ impl Choices {
             Action::Dot(on) => self.dot = *on,
             Action::HermesChats(on) => self.chats = *on,
             Action::HermesPrompts(on) => self.prompts = *on,
+            Action::Files(on) => self.files = *on,
             _ => return false,
         }
         self.chats &= self.dot;
         self.prompts &= self.dot;
+        self.files &= self.dot || self.local;
         true
     }
 }
@@ -47,6 +49,7 @@ impl<B: Backend> Host<B> {
                 | Action::Dot(false)
                 | Action::HermesChats(false)
                 | Action::HermesPrompts(false)
+                | Action::Files(false)
         ) && let Some(mut saved) = self.io.preferences().cloned()
         {
             saved.choices.update(action);
@@ -113,6 +116,7 @@ impl<B: Backend> Host<B> {
             self.dot = false;
             self.chats = false;
             self.prompts = false;
+            self.files = false;
             // An action queued against the old scope cannot grant the new one.
             return Ok(());
         } else if same {
@@ -121,6 +125,7 @@ impl<B: Backend> Host<B> {
                 dot: self.dot,
                 chats: self.chats,
                 prompts: self.prompts,
+                files: self.files,
             };
             if let Some(previous) = self.suspended.take() {
                 if passive {
@@ -153,11 +158,15 @@ impl<B: Backend> Host<B> {
         next.prompts = next.dot && next.prompts && self.io.prompts_available()?;
 
         let active = next.local || next.dot;
+        next.files &= active;
         let changed = next.local != self.allowed || next.dot != self.dot;
         if changed && self.suspended.is_none() {
             self.io.access(next.local, next.dot, &scope)?;
         }
-        // access may have just allocated a new lease with both switches off.
+        // Access may have just allocated a new lease with optional switches off.
+        if changed || next.files != self.files {
+            self.io.set_files(next.files);
+        }
         if changed || next.chats != self.chats {
             self.io.set_chats(next.chats);
         }
@@ -178,6 +187,7 @@ impl<B: Backend> Host<B> {
         self.dot = next.dot;
         self.chats = next.chats;
         self.prompts = next.prompts;
+        self.files = next.files;
         Ok(())
     }
 }

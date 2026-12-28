@@ -710,6 +710,14 @@ impl crate::view::Style {
                     ));
                 }
             }
+            if h.local || h.dot {
+                controls = controls.child(self.settings_switch(
+                    "files",
+                    "Share files with Dot",
+                    h.files,
+                    |s, on| s.send(Action::Files(on)),
+                ));
+            }
             if h.local && h.adapters.is_some() {
                 controls = controls.child(self.settings_link(
                     "add-agent",

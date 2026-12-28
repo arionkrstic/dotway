@@ -41,6 +41,7 @@ pub enum Action {
     Dot(bool),
     HermesChats(bool),
     HermesPrompts(bool),
+    Files(bool),
     CheckFunnel,
     Enable {
         route: Route,

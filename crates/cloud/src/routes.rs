@@ -452,7 +452,7 @@ const ACTIONS: [(&str, &str, &[&str]); 11] = [
     ),
     (
         "agent_send",
-        "Prompt an approved session. Existing sessions resume automatically when loading history is allowed. Reuse request on retry.",
+        "Prompt an approved session. Reuse request on retry. Check agent_capabilities before attaching inline files or forwarding all attachments from app_request_id with permission. Keep requests under 128 KiB.",
         &["session", "request", "text"],
     ),
     (
@@ -474,6 +474,10 @@ pub(super) fn catalog(result: &mut Value) -> Result<()> {
         if is_search(name) {
             props["session"] = json!({"type":"string","minLength":1});
         }
+        if name == "agent_send" {
+            props["files"] = Attachment::schema();
+            props["app_request_id"] = json!({"type":"string","minLength":1,"description":"Forward all original files from this app request instead of providing files."});
+        }
         let mut required = vec!["profile"];
         for field in fields {
             props[*field] = json!({"type":"string","minLength":1});
@@ -490,6 +494,70 @@ pub(super) fn catalog(result: &mut Value) -> Result<()> {
 fn is_search(name: &str) -> bool {
     matches!(name, "agent_search" | "agent_semantic_search")
 }
+// Take the routes lock before entering Cloud::update, as attach() does.
+// Both Dot's token and the originating local profile must still be live.
+impl Routes {
+    fn exchange<'a>(
+        &self,
+        c: &Cloud,
+        l: &'a Ledger,
+        t: &str,
+        request: &str,
+    ) -> Result<&'a Exchange> {
+        l.access(t, "messages:reply")?;
+        if !c.file_access_enabled() || !c.local_access_enabled() {
+            return Err(Error::Agent(a::Error::Denied));
+        }
+        let e = l
+            .entries
+            .iter()
+            .find(|e| e.receipt.request_id == request)
+            .ok_or(Error::Invalid)?;
+        c.check(l, &e.session)?;
+        let p = self.profiles.get(&e.session.agent).ok_or(Error::Denied)?;
+        p.check(l)?;
+        if !p.policy.dot.send
+            || matches!(e.receipt.status, Status::Rejected(_))
+            || p.policy.channel.as_deref() != Some(e.channel.as_str())
+        {
+            return Err(Error::Denied);
+        }
+        l.live_exchange(e).ok_or(Error::Agent(a::Error::Denied))
+    }
+}
+
+pub(super) fn file_call(c: &Cloud, t: &str, p: &Value) -> Result<Value> {
+    let routes =
+        c.0.routes
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .upgrade()
+            .ok_or(Error::ProfileUnavailable)?;
+    let args = &p["arguments"];
+    let request = args["request_id"]
+        .as_str()
+        .filter(|s| valid(s))
+        .ok_or(Error::Invalid)?;
+    c.update(|l| {
+        let x = routes.exchange(c, l, t, request)?;
+        if p["name"] == "read_app_file" {
+            if args.as_object().is_none_or(|o| o.len() != 2) {
+                return Err(Error::Invalid);
+            }
+            let index = args["index"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or(Error::Invalid)?;
+            let file = x.sent.get(index).ok_or(Error::Invalid)?;
+            return Ok(
+                json!({"content":[file.mcp()],"structuredContent":file.summary(),"isError":false}),
+            );
+        }
+        let reply = files::reply_payload(args, &x.sent)?;
+        l.call(p, reply)
+    })
+}
+
 pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
     let name = params["name"].as_str().ok_or(Error::Invalid)?;
     if name == "agent_profiles" {
@@ -547,12 +615,29 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
         }
         _ => return Err(Error::Invalid),
     };
+    let source = args
+        .get("app_request_id")
+        .map(|v| v.as_str().filter(|s| valid(s)).ok_or(Error::Invalid))
+        .transpose()?;
+    let inline = args.get("files");
+    let attached = inline.is_some() || source.is_some();
+    // A later opt-in cannot expose output from an already running turn.
+    let sharing_at_start = c.file_access_enabled();
+    if attached && (name != "agent_send" || (inline.is_some() && source.is_some())) {
+        return Err(Error::Invalid);
+    }
+    let mut files = Attachment::parse(inline).map_err(|_| Error::Invalid)?;
     let scoped = is_search(name) && args.get("session").is_some();
     if scoped && !args["session"].as_str().is_some_and(valid) {
         return Err(Error::Invalid);
     }
     if args.as_object().is_none_or(|v| {
-        v.len() != fields.len() + 1 + usize::from(scoped) + usize::from(args.get("page").is_some())
+        v.len()
+            != fields.len()
+                + 1
+                + usize::from(attached)
+                + usize::from(scoped)
+                + usize::from(args.get("page").is_some())
     }) {
         return Err(Error::Invalid);
     }
@@ -583,6 +668,12 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
     let check = |l: &Ledger| {
         l.access(token, "agents:act")?;
         p.check(l)?;
+        if attached && !(sharing_at_start && c.file_access_enabled()) {
+            return Err(Error::Agent(a::Error::Denied));
+        }
+        if let Some(r) = source {
+            routes.exchange(c, l, token, r)?;
+        }
         if !c.0.dot_access.load(Ordering::SeqCst) || !p.allows(name) {
             return Err(Error::Denied);
         }
@@ -590,6 +681,12 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
     };
     let sessions = c.update(|l| {
         check(l)?;
+        if let Some(r) = source {
+            files = routes.exchange(c, l, token, r)?.sent.clone();
+            if files.is_empty() {
+                return Err(Error::Invalid);
+            }
+        }
         let mut sessions = p.policy.sessions.clone();
         if let Some(more) = l.routing.created.get(id) {
             sessions.extend(more.iter().cloned())
@@ -613,6 +710,7 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
     {
         return Err(Error::Agent(a::Error::Denied));
     }
+    let mut output_files = Vec::new();
     let data = if name == "agent_profile" || (p.native && name == "agent_capabilities") {
         let actions: Vec<_> = ACTIONS
             .iter()
@@ -721,6 +819,8 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
                         })
                         .collect();
                     json!({"profile":id,"protocol":"acp","sessionList":list,"sessionLoad":load,
+                        "images":c.file_access_enabled() && p.allows("agent_send") && client.supports_images(),
+                        "files":c.file_access_enabled() && p.allows("agent_send") && client.supports_files(),
                         "workspaceHistory":workspace_history && list && load,"actions":actions,
                         "searchRequiresSession":!list,"readOnly":!p.allows("agent_send") && !p.allows("agent_new")})
                 }
@@ -818,10 +918,11 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
                     // Loading can block. Recheck the grant before claiming or sending the prompt.
                     c.update(|l| check(l)).map_err(|_| a::Error::Denied)?;
                     let mut active = p.active.lock().map_err(|_| a::Error::Denied)?;
-                    client.prompt(
+                    client.prompt_with_files(
                         session,
                         request,
                         args["text"].as_str().ok_or(a::Error::Invalid)?,
+                        &files,
                     )?;
                     let cancel = Arc::new(AtomicBool::new(false));
                     *active = Some(Active {
@@ -837,6 +938,9 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
                     };
                     p.active.lock().map_err(|_| a::Error::Denied)?.take();
                     let turn = result?;
+                    if sharing_at_start && c.file_access_enabled() {
+                        output_files = turn.files;
+                    }
                     json!({"chunks":turn.chunks,"stopReason":turn.stop})
                 }
                 _ => return Err(a::Error::Invalid),
@@ -852,7 +956,17 @@ pub(super) fn action(c: &Cloud, token: &str, params: &Value) -> Result<Value> {
         outcome.map_err(Error::Agent)?
     };
     c.update(|l| check(l))?;
-    Ok(
-        json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data,"isError":false}),
-    )
+    let mut data = data;
+    let mut content = vec![];
+    if !output_files.is_empty() && c.file_access_enabled() {
+        data["files"] = json!(
+            output_files
+                .iter()
+                .map(Attachment::summary)
+                .collect::<Vec<_>>()
+        );
+        content.extend(output_files.iter().map(Attachment::mcp));
+    }
+    content.insert(0, json!({"type":"text","text":data.to_string()}));
+    Ok(json!({"content":content,"structuredContent":data,"isError":false}))
 }

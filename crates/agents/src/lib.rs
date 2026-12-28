@@ -6,7 +6,9 @@ use std::{
     path::PathBuf,
 };
 
+mod attachment;
 mod client;
+pub use attachment::Attachment;
 mod server;
 pub use client::{Approved, Client, Turn};
 pub use server::Server;
@@ -64,6 +66,26 @@ pub trait Dot {
     }
     fn open(&self, binding: &Binding) -> Result<String>;
     fn message(&self, scope: &Scope, request: &str, text: &str) -> Result<String>;
+    /// Inline data only. An existing text backend never silently drops a file.
+    fn files_enabled(&self) -> bool {
+        false
+    }
+    fn message_with_files(
+        &self,
+        scope: &Scope,
+        request: &str,
+        text: &str,
+        files: &[Attachment],
+    ) -> Result<(String, Vec<Attachment>)> {
+        if !files.is_empty() {
+            return Err(Error::Unsupported);
+        }
+        self.message(scope, request, text)
+            .map(|reply| (reply, vec![]))
+    }
+    fn reply_files(&self, _scope: &Scope, _request: &str) -> Result<Vec<Attachment>> {
+        Ok(vec![])
+    }
     fn receipt(&self, _scope: &Scope, _request: &str) -> Result<String> {
         Err(Error::Unsupported)
     }

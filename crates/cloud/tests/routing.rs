@@ -126,7 +126,7 @@ fn peer() {
         };
         let r = match method {
             "initialize" => {
-                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}})
+                json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"embeddedContext":true},"loadSession":true,"sessionCapabilities":{"list":{}}}})
             }
             "session/list" => {
                 let cwd = p["cwd"].as_str().unwrap();
@@ -286,6 +286,12 @@ fn peer() {
                     .push(json!({"role":"agent","text":reply}));
                 save_peer_state(&state);
                 update(sid, "agent_message_chunk", &reply);
+                for block in p["prompt"].as_array().unwrap().iter().skip(1) {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":block}}})
+                    );
+                }
                 json!({"stopReason":"end_turn"})
             }
             "session/cancel" => {
@@ -438,17 +444,52 @@ async fn desktop_permissions() {
     let owned = json!({"profile":"studio-prompts","session":"fresh","request":"owned","text":"ok"});
     assert!(call("agent_send", owned).await["result"].is_object());
     prompts.store(false, SeqCst);
-    let mut retry = send;
+    let mut retry = send.clone();
     retry["request"] = json!("blocked");
     assert!(call("agent_send", retry).await["result"].is_null());
     assert_eq!(call("agent_cancel", cancel).await["error"]["code"], -32010);
-    for path in [state, task_dir.join(PEER_STATE)] {
+    for path in [state.clone(), task_dir.join(PEER_STATE)] {
         assert_eq!(
             audit_count(&load_peer_state(&path), "session/prompt", None, None),
             1
         );
     }
     assert!(call("agent_read", read.clone()).await["result"].is_object());
+    prompts.store(true, SeqCst);
+    // Exercise the full Dot RPC -> stdio ACP -> MCP content path. Denial must
+    // not claim the request, and a duplicate must not prompt the peer twice.
+    let mut share = send.clone();
+    share["request"] = json!("send-files");
+    share["files"] = json!([
+        {"name":"chart.png","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
+        {"name":"raw.bin","mimeType":"application/octet-stream","data":"AAH/Ag=="}
+    ]);
+    assert!(call("agent_send", share.clone()).await["result"].is_null());
+    c.set_file_access(true);
+    let caps = call("agent_capabilities", custom.clone()).await;
+    assert_eq!(caps["result"]["structuredContent"]["files"], true);
+    assert_eq!(caps["result"]["structuredContent"]["images"], true);
+    let answer = call("agent_send", share.clone()).await;
+    let blocks = &answer["result"]["content"];
+    assert_eq!(blocks[1]["type"], "image", "{answer}");
+    assert_eq!(blocks[1]["data"], share["files"][0]["data"]);
+    assert_eq!(blocks[2]["resource"]["blob"], share["files"][1]["data"]);
+    assert!(
+        !answer["result"]["structuredContent"]
+            .to_string()
+            .contains("AAH/Ag==")
+    );
+    assert!(call("agent_send", share.clone()).await["result"].is_null());
+    c.set_file_access(false);
+    assert_eq!(
+        audit_count(
+            &load_peer_state(&state),
+            "session/prompt",
+            None,
+            Some("send-files")
+        ),
+        1
+    );
     host.revoke("hermes-desktop").unwrap();
     assert_eq!(call("agent_read", read).await, 401);
 }
@@ -897,6 +938,7 @@ async fn run() {
     rpc(&c, &t, "events/subscribe", sub()).await;
     let mut acp_id = Value::Null;
     for mode in [Protocol::Mcp, Protocol::Acp] {
+        c.set_file_access(matches!(mode, Protocol::Acp));
         let ipc = host.listen("dev", mode).unwrap();
         let file = cwd.join("ticket");
         let mut wrong: Value = serde_json::from_slice(ipc.ticket()).unwrap();
@@ -948,7 +990,7 @@ async fn run() {
             write(
                 3,
                 "session/prompt",
-                json!({"sessionId":s,"prompt":[{"type":"text","text":"hi"}]}),
+                json!({"sessionId":s,"prompt":[{"type":"text","text":"hi"},{"type":"resource","resource":{"uri":"dotway://share/report.bin","mimeType":"application/octet-stream","blob":"AAH/Ag=="}}]}),
             );
         }
         let mut id = Value::Null;
@@ -989,7 +1031,21 @@ async fn run() {
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert!(w.try_wait().unwrap().is_none());
         }
-        call("reply_to_app", json!({"request_id":id,"text":"from Dot"})).await;
+        let mut final_args = json!({"request_id":id,"text":"from Dot"});
+        if !mcp {
+            let forward = json!({"profile":"dev","session":"known","request":"forward-once","text":"review","app_request_id":id});
+            c.set_file_access(false);
+            assert!(call("agent_send", forward.clone()).await["result"].is_null());
+            c.set_file_access(true);
+            let forwarded = call("agent_send", forward).await;
+            assert_eq!(
+                forwarded["result"]["content"][1]["resource"]["blob"], "AAH/Ag==",
+                "{forwarded}"
+            );
+            final_args["return_files"] = json!([0]);
+        }
+        let accepted = call("reply_to_app", final_args).await;
+        assert!(accepted["result"].is_object(), "{accepted}");
         if let Some(w) = watcher {
             let out = w.wait_with_output().unwrap();
             assert!(out.status.success());
@@ -1022,6 +1078,11 @@ async fn run() {
             assert!(read()["error"].is_object());
             host.pause(false).unwrap();
         } else {
+            let attachment = read();
+            assert_eq!(
+                attachment["params"]["update"]["content"]["resource"]["blob"], "AAH/Ag==",
+                "{attachment}"
+            );
             assert_eq!(read()["result"]["stopReason"], "end_turn");
         }
         assert_eq!(f.0.lock().unwrap().len(), before + 1);

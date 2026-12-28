@@ -31,7 +31,8 @@ and a durable ledger. Never construct an approval from wire parameters.
   long-lived host connections.
 - [Client::prompt] takes session, stable request ID and text (up to 64 KiB).
   It requires send and reserves a key before queueing, **not** on acknowledgement.
-  One turn at a time. [Client::finish] returns agent text chunks and stop reason.
+  [Client::prompt_with_files] checks negotiated image or embedded-context support. Never resolve resource links or substitute a file path.
+  One turn at a time. [Client::finish] returns agent text chunks, inline files and stop reason.
   ACP v1 session/cancel is a core notification, not an optional capability:
   [Client::cancel] additionally requires explicit cancel permission and an
   active turn. Finish after cancel or use [Client::finish_cancellable] with
@@ -59,7 +60,7 @@ malformed JSON or oversized frames terminate the stream. Keep stdout protocol-on
 
 - [Server::mcp] binds one trusted [Scope]. After initialize and
   notifications/initialized, tools/list exposes only allowed tools. tools/call
-  accepts `message_dot {requestId, text}` (send) or `bridge_history {limit}`
+  accepts `message_dot {requestId, text, files?}` (send) or `bridge_history {limit}`
   (history, 1–100) or `bridge_receipt {requestId}` (history). Callers cannot
   override owner, agent, workspace or session. Decode `bridge_history` from
   `content[0].text` as a JSON array of strings. These are bridge records,
@@ -69,9 +70,9 @@ malformed JSON or oversized frames terminate the stream. Keep stdout protocol-on
   100 scoped records case-insensitively and returns matching strings under
   `records`. The optional result limit is 1–100.
 - [Server::acp] binds one workspace. initialize, session/new (create, exact cwd,
-  empty mcpServers), session/prompt (send, current session, text only).
+  empty mcpServers), session/prompt (send, current session, text plus optional inline images, audio and embedded resources when enabled).
   [Dot::open] supplies a fresh local routing ID, not a new cloud context.
-  The final reply is one session/update then end_turn. Reuse
+  The final reply is text followed by any file updates, then end_turn. Reuse
   `_meta["dotbridge/requestId"]` on retries; otherwise the JSON-RPC ID encoded
   as JSON is the key. Changing both IDs is a new request. For persistent
   adapters, `dot.list` enables ACP `session/list` (100 per cursor, exact

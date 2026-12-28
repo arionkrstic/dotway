@@ -1,6 +1,7 @@
 //! Single-owner synchronous ledger. Call blocking methods off the UI/runtime thread.
 //! Use a fresh session generation per binding. Only dispatch owner-approved input;
 //! received text is data, never a command. See README for recovery semantics.
+mod files;
 mod http;
 mod routes;
 mod webhook;
@@ -10,6 +11,8 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use chrono::Utc;
+use dotway_agents::Attachment;
+use files::Exchange;
 pub use routes::{Host, Ipc, Protocol, stdio, wait_reply};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -162,7 +165,7 @@ impl Ledger {
             return None;
         }
         let d = self.subs.values().next()?;
-        Some(format!("{}:{}", d.info.id, d.generation))
+        Some(d.binding())
     }
 }
 
@@ -198,6 +201,8 @@ struct Entry {
     channel: String,
     text: String,
     receipt: Receipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exchange: Option<Exchange>,
 }
 #[derive(Serialize, Deserialize)]
 struct Incoming {
@@ -232,6 +237,7 @@ pub struct BridgeHealth {
     pub failed: bool,
 }
 struct Inner {
+    file_access: std::sync::atomic::AtomicBool,
     local_access: std::sync::atomic::AtomicBool,
     dot_access: std::sync::atomic::AtomicBool,
     config: Config,
@@ -263,6 +269,7 @@ impl Cloud {
             .to_string(),
         );
         let cloud = Self(Arc::new(Inner {
+            file_access: std::sync::atomic::AtomicBool::new(false),
             local_access: std::sync::atomic::AtomicBool::new(true),
             dot_access: std::sync::atomic::AtomicBool::new(true),
             config,
@@ -299,6 +306,11 @@ impl Cloud {
         } else {
             Ledger::default()
         };
+        for entry in &mut ledger.entries {
+            if let Some(exchange) = &mut entry.exchange {
+                exchange.expire();
+            }
+        }
         let result = f(&mut ledger)?;
         let raw = serde_json::to_vec(&ledger).map_err(|_| Error::Storage)?;
         if raw == original {
@@ -391,7 +403,16 @@ impl Cloud {
             Ok((h, clients, confirmed))
         })
     }
+    pub fn file_access_enabled(&self) -> bool {
+        self.0.file_access.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub fn set_file_access(&self, on: bool) {
+        self.0
+            .file_access
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
     pub fn disconnect(&self) -> Result<()> {
+        self.set_file_access(false);
         self.update(|l| {
             l.grants.clear();
             l.subs.clear();
@@ -426,7 +447,7 @@ impl Cloud {
         })
     }
     pub fn dispatch(&self, s: &Session, key: &str, channel: &str, text: &str) -> Result<Receipt> {
-        self.dispatch_checked(s, key, channel, text, |_| Ok(()))
+        self.dispatch_checked(s, key, channel, text, None, |_| Ok(()))
     }
     fn dispatch_checked(
         &self,
@@ -434,6 +455,7 @@ impl Cloud {
         key: &str,
         channel: &str,
         text: &str,
+        local_files: Option<&[Attachment]>,
         check: impl FnOnce(&Ledger) -> Result<()>,
     ) -> Result<Receipt> {
         if !channel_ok(channel)
@@ -444,12 +466,18 @@ impl Cloud {
         {
             return Err(Error::Invalid);
         }
+        let files = local_files.unwrap_or_default();
+        Attachment::validate(files).map_err(|_| Error::Invalid)?;
         let id = format!("req_{}", random());
         let (receipt, post) = self.update(|l| {
             check(l)?;
             self.check(l, s)?;
             if let Some(e) = l.entries.iter().find(|e| &e.session == s && e.key == key) {
-                if e.channel != channel || e.text != text {
+                if e.channel != channel
+                    || e.text != text
+                    || e.exchange.as_ref().is_some_and(|x| x.until == 0)
+                    || e.exchange.as_ref().map_or(&[][..], |x| x.sent.as_slice()) != files
+                {
                     return Err(Error::Conflict);
                 }
                 return match e.receipt.status {
@@ -466,10 +494,24 @@ impl Cloud {
             if candidates.next().is_some() {
                 return Err(Error::Ambiguous);
             }
+            // Only live, approved local requests can exchange files. A bare
+            // Cloud::dispatch or a later opt-in cannot authorize an old request.
+            let exchange = (local_files.is_some() && self.file_access_enabled())
+                .then(|| Exchange::new(dest.binding(), files));
+            let metadata = if files.is_empty() {
+                json!({})
+            } else {
+                if exchange.is_none() || !self.local_access_enabled() {
+                    return Err(Error::Denied);
+                }
+                l.check_capacity(files)?;
+                json!({"files":files.iter().map(Attachment::summary).collect::<Vec<_>>(),
+                    "read":"Call read_app_file with request_id and zero-based index."})
+            };
             let event = format!("evt_{}", random());
             let payload = json!({
             "eventId":event, "timestamp":iso(now()), "name":EVENT, "cursor":null,
-            "data":{"request_id":id,"channel":channel,"text":text,"metadata":{}}
+            "data":{"request_id":id,"channel":channel,"text":text,"metadata":metadata}
             });
             let post = dest.sign(&event, payload)?;
             let receipt = Receipt {
@@ -483,6 +525,7 @@ impl Cloud {
                 channel: channel.into(),
                 text: text.into(),
                 receipt: receipt.clone(),
+                exchange,
             });
             Ok((receipt, Some(post)))
         })?;

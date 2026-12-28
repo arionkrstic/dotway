@@ -214,6 +214,7 @@ struct Fake {
     fail: bool,
     lease_chats: bool,
     lease_prompts: bool,
+    lease_files: bool,
     no_reader: bool,
     ambiguous: bool,
     binding_changed: bool,
@@ -239,6 +240,9 @@ impl Backend for Fake {
     }
     fn set_chats(&mut self, on: bool) {
         self.lease_chats = self.allowed && on;
+    }
+    fn set_files(&mut self, on: bool) {
+        self.lease_files = on && self.allowed;
     }
     fn set_prompts(&mut self, on: bool) {
         self.lease_prompts = self.allowed && on;
@@ -288,6 +292,7 @@ impl Backend for Fake {
         // Model a backend that replaces its lease on every access change.
         self.lease_chats = false;
         self.lease_prompts = false;
+        self.lease_files = false;
         self.allowed = on;
         Ok(())
     }
@@ -297,6 +302,7 @@ impl Backend for Fake {
         self.allowed = false;
         self.lease_chats = false;
         self.lease_prompts = false;
+        self.lease_files = false;
     }
 }
 
@@ -334,6 +340,31 @@ fn restart_is_offline_and_installs_optional_consent_on_the_new_lease() {
         assert!(h.dot && h.allowed);
         assert_eq!((h.io.lease_chats, h.io.lease_prompts), (chats, prompts));
     }
+}
+
+#[test]
+fn sharing_is_opt_in_and_bound_to_the_active_agent_scope() {
+    let mut h = approved();
+    assert!(!h.files && !h.io.lease_files);
+    h.step(Action::Files(true));
+    h.step(Action::Dot(false));
+    assert!(h.io.lease_files && !h.prompts && h.allowed);
+    h.step(Action::Quit);
+    assert!(!h.io.lease_files);
+    let mut h = Host::new(h.io);
+    h.step(enable_saved());
+    assert!(h.files && h.io.lease_files);
+    h.step(Action::Permission(false));
+    h.step(Action::Dot(true));
+    assert!(!h.files && !h.io.lease_files);
+    h.step(Action::Files(true));
+    assert!(h.io.lease_files);
+    h.step(Action::Files(false));
+    assert!(!h.io.lease_files && h.dot);
+    h.step(Action::Files(true));
+    h.io.binding_changed = true;
+    h.step(Action::CheckSubscription);
+    assert!(!h.files && !h.io.lease_files);
 }
 
 #[test]

@@ -670,6 +670,11 @@ impl Backend for Live {
             lease.chats.store(on, SeqCst);
         }
     }
+    fn set_files(&mut self, on: bool) {
+        if let Some(cloud) = &self.cloud {
+            cloud.set_file_access(on && self.lease.is_some());
+        }
+    }
     fn set_prompts(&mut self, on: bool) {
         if let Some(lease) = &self.lease {
             lease.prompts.store(on, SeqCst);
@@ -781,6 +786,7 @@ impl Backend for Live {
         if !on {
             self.listening = false;
             if let Some(cloud) = &self.cloud {
+                cloud.set_file_access(false);
                 cloud.set_dot_access(false);
                 cloud.set_local_access(false);
             }

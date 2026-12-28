@@ -59,6 +59,7 @@ trait Backend {
     }
     fn set_chats(&mut self, _on: bool) {}
     fn set_prompts(&mut self, _on: bool) {}
+    fn set_files(&mut self, _on: bool) {}
     fn enable(&mut self, route: Route, origin: Option<String>) -> Result<Registration, Fault>;
     fn replace_secret(&mut self) -> Result<(), Fault>;
     fn start(&mut self, callback: &str) -> Result<(), Fault>;
@@ -93,6 +94,8 @@ struct Choices {
     dot: bool,
     chats: bool,
     prompts: bool,
+    #[serde(default)]
+    files: bool,
 }
 
 struct Host<B> {
@@ -104,6 +107,7 @@ struct Host<B> {
     dot: bool,
     chats: bool,
     prompts: bool,
+    files: bool,
     restart: bool,
     reviewing: bool,
     authorized: bool,
@@ -119,6 +123,7 @@ impl<B: Backend> Host<B> {
             dot: false,
             chats: false,
             prompts: false,
+            files: false,
             restart: false,
             reviewing: false,
             authorized: false,
@@ -133,6 +138,7 @@ impl<B: Backend> Host<B> {
         self.dot = false;
         self.chats = false;
         self.prompts = false;
+        self.files = false;
         self.reviewing = false;
         self.authorized = false;
     }
@@ -515,6 +521,7 @@ impl Bridge for Service {
                     dot: h.dot,
                     chats: h.chats,
                     prompts: h.prompts,
+                    files: h.files,
                     inbound: h.io.agents_inbound(),
                     has_reader: h.io.chats_available().unwrap_or(false),
                     agent_grant: h.io.agent_grant(),
@@ -550,6 +557,7 @@ impl Bridge for Service {
                                 s.health.dot = false;
                                 s.health.chats = false;
                                 s.health.prompts = false;
+                                s.health.files = false;
                                 s.health.authorized = false;
                                 s.health.subscribed = false;
                             } else {

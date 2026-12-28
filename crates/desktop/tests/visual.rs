@@ -311,6 +311,7 @@ fn render_onboarding() {
                     "scope",
                     "add-agent",
                     "tasks",
+                    "files",
                     "health-check",
                     "close-tray",
                     "startup",
@@ -526,6 +527,7 @@ fn render_onboarding() {
             if matches!(scenario, "settings" | "settings-back" | "settings-bottom") {
                 assert!(json.contains("Dot can read and create sessions"));
                 assert!(json.contains("Dot can run and stop tasks"));
+                assert!(json.contains("Share files with Dot"));
                 assert!(json.contains("Connect another agent"));
                 assert!(!json.contains("Hermes"));
                 for hidden in ["Total requests", "Reset connection"] {

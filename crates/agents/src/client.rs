@@ -20,6 +20,7 @@ pub struct Approved {
 }
 pub struct Turn {
     pub chunks: Vec<String>,
+    pub files: Vec<Attachment>,
     pub stop: String,
 }
 enum Claims<'a> {
@@ -37,6 +38,7 @@ pub struct Client<'a> {
     timeout: Duration,
     list: bool,
     load: bool,
+    prompts: PromptCapabilities,
     seq: u64,
     sessions: HashSet<String>,
     loadable: HashSet<String>,
@@ -94,34 +96,82 @@ fn same_workspace(approved: &str, reported: &str) -> bool {
     false
 }
 
-fn collect_text(
-    update: &Value,
-    replay: bool,
-    chunks: &mut Vec<String>,
-    bytes: &mut usize,
-) -> Result<()> {
-    match update["sessionUpdate"].as_str() {
-        Some("agent_message_chunk") => {}
-        Some("user_message_chunk") if replay => {}
-        _ => return Ok(()),
-    }
-    let content = &update["content"];
-    let blocks = match content {
-        Value::Array(items) => items.as_slice(),
-        block => std::slice::from_ref(block),
-    };
-    for block in blocks {
-        if block["type"] != "text" {
-            continue;
+#[derive(Default)]
+struct PromptCapabilities {
+    images: bool,
+    files: bool,
+}
+
+impl PromptCapabilities {
+    fn parse(agent: &Value) -> Self {
+        let caps = &agent["promptCapabilities"];
+        Self {
+            images: caps["image"] == true,
+            files: caps["embeddedContext"] == true,
         }
-        let text = block["text"].as_str().ok_or(Error::Invalid)?;
-        *bytes += text.len();
-        if *bytes > MAX as usize || chunks.len() >= 8192 {
-            return Err(Error::Invalid);
-        }
-        chunks.push(text.to_owned());
     }
-    Ok(())
+
+    fn blocks(&self, text: &str, files: &[Attachment]) -> Result<Vec<Value>> {
+        Attachment::validate(files)?;
+        let mut blocks = vec![json!({"type":"text","text":text})];
+        for file in files {
+            let block = file.acp();
+            match block["type"].as_str() {
+                Some("image") if self.images => {}
+                Some("resource") if self.files => {}
+                _ => return Err(Error::Unsupported),
+            }
+            blocks.push(block);
+        }
+        Ok(blocks)
+    }
+}
+
+#[derive(Default)]
+struct Output {
+    chunks: Vec<String>,
+    bytes: usize,
+    files: Vec<Attachment>,
+}
+
+impl Output {
+    fn collect(&mut self, params: &Value, session: &str, replay: bool) -> Result<()> {
+        if params["sessionId"].as_str() != Some(session) {
+            return Ok(());
+        }
+        let update = &params["update"];
+        match update["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") => {}
+            Some("user_message_chunk") if replay => {}
+            _ => return Ok(()),
+        }
+        let blocks = match &update["content"] {
+            Value::Array(items) => items.as_slice(),
+            block => std::slice::from_ref(block),
+        };
+        for block in blocks {
+            match block["type"].as_str() {
+                Some("text") => {
+                    let text = block["text"].as_str().ok_or(Error::Invalid)?;
+                    self.bytes += text.len();
+                    if self.bytes > MAX as usize || self.chunks.len() >= 8192 {
+                        return Err(Error::Invalid);
+                    }
+                    self.chunks.push(text.to_owned());
+                }
+                Some("image" | "audio" | "resource") if !replay => {
+                    let file = Attachment::from_acp(block, self.files.len())?;
+                    self.files.push(file);
+                    if let Err(err) = Attachment::validate(&self.files) {
+                        self.files.pop();
+                        return Err(err);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Client<'_> {
@@ -130,6 +180,12 @@ impl Drop for Client<'_> {
     }
 }
 impl<'a> Client<'a> {
+    pub fn supports_images(&self) -> bool {
+        self.prompts.images
+    }
+    pub fn supports_files(&self) -> bool {
+        self.prompts.files
+    }
     pub fn supports_list(&self) -> bool {
         self.list
     }
@@ -214,6 +270,7 @@ impl<'a> Client<'a> {
             timeout,
             list: false,
             load: false,
+            prompts: PromptCapabilities::default(),
             seq: 0,
             sessions: HashSet::new(),
             discovered: HashSet::new(),
@@ -247,6 +304,7 @@ impl<'a> Client<'a> {
         let caps = &r["agentCapabilities"];
         c.list = caps["sessionCapabilities"]["list"].is_object();
         c.load = caps["loadSession"] == true;
+        c.prompts = PromptCapabilities::parse(caps);
         Ok(c)
     }
     fn close(&mut self) {
@@ -286,14 +344,14 @@ impl<'a> Client<'a> {
     }
     fn call(&mut self, m: &str, p: Value, s: Option<&str>) -> Result<(Value, Vec<String>)> {
         let end = self.start(m, p)?;
-        self.receive(end, s, None)
+        self.receive(end, s, None).map(|(r, out)| (r, out.chunks))
     }
     fn receive(
         &mut self,
         end: Instant,
         s: Option<&str>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<(Value, Vec<String>)> {
+    ) -> Result<(Value, Output)> {
         let result = self.read_reply(end, s, cancel);
         if result.is_err() {
             self.close()
@@ -305,9 +363,8 @@ impl<'a> Client<'a> {
         end: Instant,
         s: Option<&str>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<(Value, Vec<String>)> {
-        let mut chunks = vec![];
-        let mut bytes = 0;
+    ) -> Result<(Value, Output)> {
+        let mut output = Output::default();
         loop {
             let wait = end
                 .checked_duration_since(Instant::now())
@@ -344,16 +401,10 @@ impl<'a> Client<'a> {
                         failure(id, -32601, "Unavailable")
                     };
                     self.send(reply)?;
-                } else if m == "session/update"
-                    && s.is_some()
-                    && v["params"]["sessionId"].as_str() == s
-                {
-                    collect_text(
-                        &v["params"]["update"],
-                        self.pending.is_none(),
-                        &mut chunks,
-                        &mut bytes,
-                    )?;
+                } else if m == "session/update" {
+                    if let Some(session) = s {
+                        output.collect(&v["params"], session, self.pending.is_none())?;
+                    }
                 }
                 continue;
             }
@@ -365,12 +416,12 @@ impl<'a> Client<'a> {
             }
             // Some peers acknowledge session/load with explicit null after replay.
             if s.is_some() && self.pending.is_none() && v.get("result") == Some(&Value::Null) {
-                return Ok((json!({}), chunks));
+                return Ok((json!({}), output));
             }
             if !v["result"].is_object() {
                 return Err(Error::Invalid);
             }
-            return Ok((v["result"].clone(), chunks));
+            return Ok((v["result"].clone(), output));
         }
     }
     /// Follow bounded pagination, restricted to the approved workspace.
@@ -485,6 +536,15 @@ impl<'a> Client<'a> {
     }
     /// Begins one turn. Call finish even after cancellation.
     pub fn prompt(&mut self, s: &str, request: &str, text: &str) -> Result<()> {
+        self.prompt_with_files(s, request, text, &[])
+    }
+    pub fn prompt_with_files(
+        &mut self,
+        s: &str,
+        request: &str,
+        text: &str,
+        files: &[Attachment],
+    ) -> Result<()> {
         require(self.policy.send)?;
         self.idle()?;
         if !self.sessions.contains(s) {
@@ -492,6 +552,7 @@ impl<'a> Client<'a> {
         }
         valid(request)?;
         body(text)?;
+        let prompt = self.prompts.blocks(text, files)?;
         let ledger: &dyn Ledger = match &self.ledger {
             Claims::Borrowed(l) => *l,
             Claims::Owned(l) => l.as_ref(),
@@ -508,7 +569,7 @@ impl<'a> Client<'a> {
             "session/prompt",
             json!({
                 "sessionId": s,
-                "prompt": [{"type":"text","text":text}],
+                "prompt": prompt,
                 "_meta": {"dotbridge/requestId":request}
             }),
         )?;
@@ -538,9 +599,10 @@ impl<'a> Client<'a> {
         let (s, end) = self.pending.clone().ok_or(Error::Stale)?;
         let result = self.receive(end, Some(&s), cancel);
         self.pending = None;
-        let (r, chunks) = result?;
+        let (r, output) = result?;
         Ok(Turn {
-            chunks,
+            chunks: output.chunks,
+            files: output.files,
             stop: field(&r, "stopReason")?.into(),
         })
     }
@@ -549,6 +611,96 @@ impl<'a> Client<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn attachment(name: &str, mime: &str, data: &str) -> Attachment {
+        Attachment {
+            name: name.into(),
+            mime_type: mime.into(),
+            data: data.into(),
+        }
+    }
+
+    #[test]
+    fn prompt_requires_each_advertised_block_type() {
+        let image = attachment(
+            "pixel.gif",
+            "image/gif",
+            "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==",
+        );
+        let note = attachment("note.txt", "text/plain", "aGk=");
+        let files = [image, note];
+        let none = PromptCapabilities::parse(&json!({}));
+        let text = json!({"type":"text","text":"hi"});
+        assert_eq!(none.blocks("hi", &[]).unwrap(), [text.clone()]);
+        assert_eq!(none.blocks("hi", &files), Err(Error::Unsupported));
+        let images = PromptCapabilities::parse(&json!({"promptCapabilities":{"image":true}}));
+        assert!(images.blocks("hi", &files[..1]).is_ok());
+        let resources = PromptCapabilities::parse(&json!({
+            "promptCapabilities":{"embeddedContext":true}
+        }));
+        assert!(resources.blocks("hi", &files[1..]).is_ok());
+        for advertised in [
+            json!({"image":true}),
+            json!({"embeddedContext":true}),
+            json!({"image":"true","embeddedContext":true}),
+        ] {
+            let caps = PromptCapabilities::parse(&json!({"promptCapabilities":advertised}));
+            assert_eq!(caps.blocks("hi", &files), Err(Error::Unsupported));
+        }
+        let caps = PromptCapabilities::parse(&json!({
+            "promptCapabilities":{"image":true,"embeddedContext":true}
+        }));
+        let blocks = caps.blocks("hi", &files).unwrap();
+        assert_eq!(blocks, [text, files[0].acp(), files[1].acp()]);
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[2]["type"], "resource");
+        assert!(caps.blocks("hi", &vec![files[1].clone(); 5]).is_err());
+    }
+
+    #[test]
+    fn only_live_matching_agent_messages_supply_files() {
+        let mut output = Output::default();
+        let block = attachment("note.txt", "text/plain", "aGk=").acp();
+        let mut params = json!({"sessionId":"s","update":{
+            "sessionUpdate":"agent_message_chunk","content":block
+        }});
+        output.collect(&params, "other", false).unwrap();
+        output.collect(&params, "s", true).unwrap();
+        for kind in [
+            "user_message_chunk",
+            "agent_thought_chunk",
+            "tool_call",
+            "tool_call_update",
+        ] {
+            params["update"]["sessionUpdate"] = json!(kind);
+            output.collect(&params, "s", false).unwrap();
+        }
+        assert!(output.files.is_empty());
+        params["update"]["sessionUpdate"] = json!("agent_message_chunk");
+        params["update"]["content"] = json!([
+            {"type":"text","text":"before"}, block, {"type":"text","text":"after"}
+        ]);
+        output.collect(&params, "s", false).unwrap();
+        assert_eq!(output.chunks, ["before", "after"]);
+        assert_eq!(output.files.len(), 1);
+        assert_eq!(output.files[0].data, "aGk=");
+        params["update"]["content"] = json!({
+            "type":"image","mimeType":"image/gif",
+            "data":"R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+        });
+        output.collect(&params, "s", false).unwrap();
+        assert_eq!(output.files[1].mime_type, "image/gif");
+        params["update"]["content"] = block;
+        assert!(output.collect(&params, "s", false).is_err()); // duplicate filename
+        assert_eq!(output.files.len(), 2);
+        for i in 2..4 {
+            params["update"]["content"] =
+                attachment(&format!("note-{i}.txt"), "text/plain", "aGk=").acp();
+            output.collect(&params, "s", false).unwrap();
+        }
+        params["update"]["content"] = attachment("extra.txt", "text/plain", "aGk=").acp();
+        assert!(output.collect(&params, "s", false).is_err());
+    }
 
     #[test]
     fn listing_requires_workspace_even_after_an_empty_page() {
@@ -606,8 +758,7 @@ mod tests {
 
     #[test]
     fn replay_only_collects_visible_text_in_order() {
-        let mut chunks = Vec::new();
-        let mut bytes = 0;
+        let mut output = Output::default();
         for kind in [
             "user_message_chunk",
             "agent_thought_chunk",
@@ -618,20 +769,19 @@ mod tests {
                 {"type":"image","text":"hidden"},
                 {"type":"text","text":"!"}
             ]});
-            collect_text(&update, true, &mut chunks, &mut bytes).unwrap();
+            let params = json!({"sessionId":"s","update":update});
+            output.collect(&params, "s", true).unwrap();
         }
         let user =
             json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"echo"}});
-        collect_text(&user, false, &mut chunks, &mut bytes).unwrap();
+        let params = json!({"sessionId":"s","update":user});
+        output.collect(&params, "s", false).unwrap();
         assert_eq!(
-            chunks,
+            output.chunks,
             ["user_message_chunk", "!", "agent_message_chunk", "!"]
         );
-        bytes = MAX as usize;
-        assert_eq!(
-            collect_text(&user, true, &mut chunks, &mut bytes),
-            Err(Error::Invalid)
-        );
+        output.bytes = MAX as usize;
+        assert_eq!(output.collect(&params, "s", true), Err(Error::Invalid));
     }
 
     #[test]
