@@ -30,7 +30,7 @@ Disconnect and Exit Dot Way from the tray close admission, revoke the local leas
 
 ## Connect a local agent
 
-After pairing, choose **Allow local agents**. With one event subscription and no policy file, a local client can message Dot and read that profile's bridge history. In your agent's MCP settings, set the command to the absolute path of `dotway-stdio` (`dotway-stdio.exe` on Windows) and arguments to `--profile` and `mcp-local`. For ACP use `--profile acp-local` and the Dot Way data directory as the workspace. Restart the client when re-enabling. The helper reads a short-lived capability from the OS credential store. Treat other processes with access to your user keyring as trusted. Block local agents to invalidate the listeners.
+After pairing, choose **Connect an agent**. With one event subscription and no policy file, a local client can message Dot and read that profile's bridge history. In your agent's MCP settings, set the command to the absolute path of `dotway-stdio` (`dotway-stdio.exe` on Windows) and arguments to `--profile` and `mcp-local`. For ACP use `--profile acp-local` and the Dot Way data directory as the workspace. Restart the client when re-enabling. The helper reads a short-lived capability from the OS credential store. Treat other processes with access to your user keyring as trusted. Block local agents to invalidate the listeners.
 
 ### Supported adapters
 

@@ -267,27 +267,32 @@ impl Local {
                     binding: self.p.binding.clone(),
                     session: "mcp".into(),
                 };
-                let ready = self
+                let status = self
                     .cloud
                     .read(|l| {
                         self.check(l, &scope)?;
                         let session = self.session(&scope);
-                        let e = l
+                        let Some(e) = l
                             .entries
                             .iter()
                             .find(|e| e.session == session && e.key == key)
-                            .ok_or(Error::Invalid)?;
+                        else {
+                            return Ok(2);
+                        };
                         if matches!(e.receipt.status, Status::Rejected(_)) {
-                            return Err(Error::Invalid);
+                            return Ok(3);
                         }
-                        Ok(e.receipt.status == Status::Complete
-                            && l.inbox.iter().any(|i| {
-                                i.message.kind == Kind::Final
-                                    && i.message.request_id.as_ref() == Some(&e.receipt.request_id)
-                            }))
+                        Ok(u8::from(
+                            e.receipt.status == Status::Complete
+                                && l.inbox.iter().any(|i| {
+                                    i.message.kind == Kind::Final
+                                        && i.message.request_id.as_ref()
+                                            == Some(&e.receipt.request_id)
+                                }),
+                        ))
                     })
                     .map_err(|_| invalid())?;
-                pipe.send_limit(&[u8::from(ready)], 1)?;
+                pipe.send_limit(&[status], 1)?;
                 continue;
             }
             if self.stopped()
@@ -704,6 +709,8 @@ pub fn wait_reply(ticket: &[u8], key: &str) -> io::Result<()> {
         pipe.send_limit(frame.as_bytes(), 256)?;
         match pipe.receive_limit(1)?.as_slice() {
             [1] => return Ok(()),
+            [2] => return Err(io::ErrorKind::NotFound.into()),
+            [3] => return Err(io::ErrorKind::PermissionDenied.into()),
             [0] => thread::sleep(delay),
             _ => return Err(invalid()),
         }
@@ -716,16 +723,55 @@ pub fn stdio(ticket: &[u8]) -> io::Result<()> {
     let t: Ticket = serde_json::from_slice(ticket).map_err(|_| invalid())?;
     let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, t.port))?;
     let mut pipe = Pipe::connect(stream, t.key, false)?;
-    let mut input = io::stdin().lock();
+    // A desktop restart invalidates the ticket. Signal EOF to the client while idle,
+    // rather than consuming its next tool call on a dead socket. Never replay a call.
+    // Only the dedicated stdio process owns stdin; read one frame at a time.
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    let (request, demand) = sync_channel::<()>(1);
+    let (send, frames) = sync_channel(0);
+    thread::Builder::new().spawn(move || {
+        let mut input = io::stdin().lock();
+        while demand.recv().is_ok() {
+            let mut line = vec![];
+            let frame = input
+                .by_ref()
+                .take(MAX_ATTACHMENT_FRAME as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .map(|_| line);
+            if send.send(frame).is_err() {
+                break;
+            }
+        }
+    })?;
     let mut output = io::stdout().lock();
     loop {
-        let mut line = vec![];
-        if input
-            .by_ref()
-            .take(MAX_ATTACHMENT_FRAME as u64 + 1)
-            .read_until(b'\n', &mut line)?
-            == 0
-        {
+        request.send(()).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        let line = loop {
+            match frames.recv_timeout(Duration::from_secs(1)) {
+                Ok(frame) => break frame?,
+                Err(RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
+                Err(RecvTimeoutError::Timeout) => {
+                    // No response is valid between requests. Peek without consuming bytes.
+                    pipe.stream.set_nonblocking(true)?;
+                    let probe = pipe.stream.peek(&mut [0]);
+                    pipe.stream.set_nonblocking(false)?;
+                    match probe {
+                        Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                        Ok(_) => return Err(invalid()),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            ()
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        };
+        if line.is_empty() {
             return Ok(());
         }
         if line.len() > MAX_ATTACHMENT_FRAME || line.last() != Some(&b'\n') {

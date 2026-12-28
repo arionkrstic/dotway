@@ -203,9 +203,6 @@ impl Desktop {
         self.confirm_reset = false;
         self.notice = "";
     }
-    fn set_local(&mut self, on: bool) {
-        self.send(Action::Permission(on));
-    }
     fn set_dot(&mut self, on: bool) {
         if on {
             self.notice = "";
@@ -558,7 +555,7 @@ impl crate::view::Style {
     }
     fn choose_agent(&self, s: &Desktop) -> El {
         if !s.health.local || s.health.adapters.is_none() {
-            return self.info("Go back and allow local agents to access Dot first.");
+            return self.info("Return to Settings and check the bridge connection.");
         }
         let mut panel = col().gap(18.);
         for tested in [false, true] {
@@ -596,7 +593,7 @@ impl crate::view::Style {
     fn connect_agent(&self, s: &Desktop, agent: Agent) -> El {
         let h = s.health;
         if !h.local || !h.subscribed || h.adapters.is_none() {
-            return self.info("Go back and allow local agents to access Dot first.");
+            return self.info("Return to Settings and check the bridge connection.");
         }
         let mut panel = col().gap(16.);
         let probe = s.setup_test.filter(|test| test.agent == agent);
@@ -739,14 +736,18 @@ impl crate::view::Style {
             "Connection details",
             SettingsPage::Connection,
         )));
-        if h.subscribed {
+        if h.subscribed
+            && (h.inbound || h.local || h.dot || matches!(s.state, ViewState::Subscribed))
+        {
             let mut controls = group();
-            controls = controls.child(self.settings_switch(
-                "local",
-                "Local agents can access Dot",
-                h.local,
-                Desktop::set_local,
-            ));
+            if !h.local && matches!(s.state, ViewState::Subscribed) {
+                controls = controls.child(
+                    self.button("connect-agent", "Connect an agent", false, true, |s| {
+                        s.close_settings();
+                    })
+                    .h(50.),
+                );
+            }
             if h.inbound && !h.agent_grant {
                 controls = controls.child(self.info(
                     "To use sessions, reconnect Dot Way in ChatGPT and approve agent access.",
@@ -789,12 +790,7 @@ impl crate::view::Style {
                     SettingsPage::Add,
                 ));
             }
-            panel = panel.child(
-                col()
-                    .gap(9.)
-                    .child(heading("Agent permissions"))
-                    .child(controls),
-            );
+            panel = panel.child(col().gap(9.).child(heading("Tools")).child(controls));
         }
         let startup = self.settings_switch(
             "startup",
@@ -871,6 +867,20 @@ impl crate::view::Style {
                                 .color(t.text)
                                 .wrap(),
                         ),
+                );
+            }
+            if h.local {
+                actions = actions.child(
+                    self.button(
+                        "disconnect-clients",
+                        "Disconnect local clients",
+                        false,
+                        true,
+                        |s| {
+                            s.send(Action::Permission(false));
+                        },
+                    )
+                    .h(48.),
                 );
             }
             actions = actions
@@ -1124,10 +1134,10 @@ mod tests {
             };
             let tree = style.settings(&s);
             assert!(find(&tree, "about").is_none());
+            assert!(find(&tree, "local").is_none());
             for key in [
                 "connected",
                 "details",
-                "local",
                 "dot",
                 "scope",
                 "add-agent",

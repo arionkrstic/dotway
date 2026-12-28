@@ -1015,6 +1015,17 @@ async fn run() {
             json!({"request_id":id,"text":"working","idempotency_key":"p"}),
         )
         .await;
+        if mcp {
+            let missing = Command::new(env!("CARGO_BIN_EXE_dotway-stdio"))
+                .arg(&file)
+                .args(["--wait", "missing-test"])
+                .output()
+                .unwrap();
+            assert!(!missing.status.success());
+            assert!(missing.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&missing.stderr).contains("No matching request"));
+            assert_eq!(f.0.lock().unwrap().len(), before + 1);
+        }
         let mut watcher = if mcp {
             Some(
                 Command::new(env!("CARGO_BIN_EXE_dotway-stdio"))
@@ -1086,8 +1097,26 @@ async fn run() {
             assert_eq!(read()["result"]["stopReason"], "end_turn");
         }
         assert_eq!(f.0.lock().unwrap().len(), before + 1);
-        drop(input);
-        assert!(child.wait().unwrap().success());
+        if mcp {
+            // The client keeps stdin open between calls. Don't leave it advertising stale tools.
+            drop(ipc);
+            for _ in 0..60 {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let stopped = child.try_wait().unwrap();
+            drop(input);
+            child.wait().unwrap();
+            assert!(
+                stopped.is_some_and(|status| !status.success()),
+                "idle helper stayed connected after listener shutdown"
+            );
+        } else {
+            drop(input);
+            assert!(child.wait().unwrap().success());
+        }
     }
     host.pause(true).unwrap();
     drop(host);

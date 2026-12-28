@@ -215,7 +215,7 @@ impl Test {
             }
         };
         format!(
-            "Connect this {name} session to Dot Way using local MCP: {config}. {install} Ask before changing settings, preserve other servers and reuse an identical configuration. Use a distinct server name if needed. Keep this session open. After I approve access here, call this server’s message_dot once with requestId {key} and text asking Dot to return Connected via reply_to_app with the event’s original request_id. {note} Never resend a pending request. Show the final reply. This one-off test grants no access to other chats or authority to run tasks. Follow host policy; ask for an explicit Yes or No before sensitive actions."
+            "Connect this {name} session to Dot Way using local MCP: {config}. {install} Ask before changing settings, preserve other servers and reuse an identical configuration. Reconnect an existing Dot Way server before the test. Verify message_dot and bridge_receipt are listed on that server. If the connection drops after sending, reconnect and check bridge_receipt with the original requestId. Never automatically resend. Use a distinct server name if needed. Keep this session open. After I approve access here, call this server’s message_dot once with requestId {key} and text asking Dot to return Connected via reply_to_app with the event’s original request_id. {note} Never resend a pending request. Show the final reply. This one-off test grants no access to other chats or authority to run tasks. Follow host policy; ask for an explicit Yes or No before sensitive actions."
         )
     }
 }

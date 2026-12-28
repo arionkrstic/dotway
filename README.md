@@ -35,7 +35,7 @@ Upgrading from DotBridge? Point your MCP client at the new `dotway-stdio` execut
 4. In Dot Way, choose **Done, what's next?** The app uses `https://chatgpt.com/connector_platform_oauth_redirect` for new registrations and keeps the saved callback on subsequent attempts.
 5. In ChatGPT, choose **Create as a plugin** → **Continue to Dot Way** → **Connect**. Return to Dot Way. Check the client ID and requested permissions. Choose **Allow access** only for a connection you just initiated; otherwise choose **Deny access**.
 6. At **Subscribe to events**, choose **Copy prompt** and paste it into your chat **with Dot**. Sign-in alone doesn't subscribe Dot to messages. Wait for **Dot is ready!**
-7. To let your local client message Dot and read its own bridge history, choose **Allow local agents**. Configure the helper below, then use the second **Copy prompt** in a chat **with your local agent**.
+7. To let your local client message Dot and read its own bridge history, choose **Connect an agent**. Configure the helper below, then use **Copy setup prompt** in a chat **with your local agent**.
 
 ### Connect the local client
 
@@ -67,13 +67,13 @@ Use `bridge_search` to find text in the last 100 bridge records for this session
 
 ### Connect another agent
 
-Turn on **Local agents can access Dot** in Settings. Choose **+ Connect another agent**, pick the app, then **Copy setup prompt** and paste it into that agent. Approve the server there. Keep the chat open until it receives Dot’s reply. Repeat in another app without disconnecting the first. A previous successful test doesn’t mean the app is still online. Each app type uses its own messaging profile; two instances of the same type share that profile. `mcp-local` still works.
+In Settings, choose **+ Connect another agent**, pick the app, then **Copy setup prompt** and paste it into that agent. Approve the server there. Keep the chat open until it receives Dot’s reply. Repeat in another app without disconnecting the first. A previous successful test doesn’t mean the app is still online. Each app type uses its own messaging profile; two instances of the same type share that profile. `mcp-local` still works.
 
 To let Dot use sessions in the other direction, review **Session access**. The switches apply to all approved agents within their allowed workspaces. History, replay and task support depend on the adapter. See [supported adapters](crates/desktop/README.md#supported-adapters).
 
 ### Share files and images
 
-Open **Settings → Agent permissions** and turn on **Share files with Dot**. This is off by default. Reconnect ACP clients after turning it on so they can detect file support. In a connected local agent, try:
+Open **Settings → Tools** and turn on **Share files with Dot**. This is off by default. Reconnect ACP clients after turning it on so they can detect file support. In a connected local agent, try:
 
 > Send Dot the attached PNG with `message_dot`. Ask Dot to describe the image and send the same file back with its reply. Use only this attachment.
 
@@ -115,7 +115,7 @@ To stop a pending turn, use `agent_cancel` with the same profile, session and se
 
 ## Manage access
 
-- **Settings → Local agents can access Dot** controls local client access. **Block agents** stops the local listeners during setup.
+- **Settings → Connection details → Disconnect local clients** stops local messaging without resetting pairing. To resume, choose **Connect an agent**. If the connection drops after sending, reconnect the client and check `bridge_receipt` with the original request ID before doing anything else.
 - **Dot can read and create sessions** controls the opposite direction. A tool appearing in ChatGPT is not proof of permission. The profile, action, workspace and session must be allowed.
 - **Disconnect** or **Exit Dot Way** from the tray stops new work. Already accepted work can finish. Closing the window normally hides it when a tray is available. Disconnecting does not revoke stored OAuth grants.
 - When you reconnect after a restart, Dot Way restores your choices only for the same identity, subscription and agent configuration. Disconnecting or resetting clears them. **Settings → Connection details → Reset connection** starts a new identity and ledger. It doesn't securely erase old encrypted files or remove the plugin in ChatGPT.

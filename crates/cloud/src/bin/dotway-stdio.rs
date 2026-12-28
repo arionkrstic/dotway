@@ -16,6 +16,23 @@ fn main() -> std::process::ExitCode {
             Ok(())
         }
     };
+    let report = |error: std::io::Error| {
+        use std::io::ErrorKind::*;
+        let message = match (wait.is_some(), error.kind()) {
+            (true, NotFound) => {
+                "No matching request in this profile. Check the original requestId and profile. Don’t resend automatically."
+            }
+            (true, PermissionDenied) => "The request was rejected. Check its bridge_receipt.",
+            (true, TimedOut) => {
+                "Still waiting for Dot. Check bridge_receipt with the original requestId."
+            }
+            _ => {
+                "Dot Way connection interrupted. Reconnect the MCP or ACP client and check any pending receipt before sending again."
+            }
+        };
+        eprintln!("{message}");
+        std::process::ExitCode::FAILURE
+    };
     let args = raw.into_iter();
     let mut args = args.peekable();
     if args.peek().is_some_and(|a| a == "--profile") {
@@ -32,11 +49,13 @@ fn main() -> std::process::ExitCode {
                     .get_password()
                     .ok()
             });
-        if ticket.is_some_and(|t| connect(t.as_bytes()).is_ok()) {
-            return std::process::ExitCode::SUCCESS;
-        }
-        eprintln!("Allow local agents in Dot Way and check the profile name.");
-        return std::process::ExitCode::FAILURE;
+        let Some(ticket) = ticket else {
+            eprintln!(
+                "Dot Way profile unavailable. Check the profile name and the bridge connection in Dot Way."
+            );
+            return std::process::ExitCode::FAILURE;
+        };
+        return connect(ticket.as_bytes()).map_or_else(report, |_| std::process::ExitCode::SUCCESS);
     }
     let Some(path) = args
         .next()
@@ -46,12 +65,12 @@ fn main() -> std::process::ExitCode {
         eprintln!("usage: dotway-stdio ABSOLUTE_TICKET_PATH");
         return std::process::ExitCode::FAILURE;
     };
-    if std::fs::read(path)
-        .and_then(|bytes| connect(&bytes))
-        .is_err()
-    {
-        eprintln!("Dot Way connection unavailable");
+    let Ok(ticket) = std::fs::read(path) else {
+        eprintln!("Couldn’t read the Dot Way ticket file.");
         return std::process::ExitCode::FAILURE;
+    };
+    if let Err(error) = connect(&ticket) {
+        return report(error);
     }
     std::process::ExitCode::SUCCESS
 }

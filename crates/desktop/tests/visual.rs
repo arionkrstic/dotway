@@ -78,10 +78,10 @@ fn render_onboarding() {
             {"t":0.2,"type":"key","name":"Enter"}
         ]"#,
         ),
-        ("subscribed", "Allow local agents", ""),
+        ("subscribed", "Connect an agent", ""),
         ("active", "Copy", ""),
         ("done", "Finish", ""),
-        ("settings", "Agent permissions", ""),
+        ("settings", "Tools", ""),
         ("agent-done", "Connection successful!", ""),
         ("agent-waiting", "Copy a new prompt", ""),
         (
@@ -126,7 +126,7 @@ fn render_onboarding() {
         ),
         (
             "settings-back",
-            "Agent permissions",
+            "Tools",
             r#"[{"t": 0.2, "type": "tap", "key": "details"}, {"t": 0.6, "type": "tap", "key": "back"}]"#,
         ),
         (
@@ -306,6 +306,9 @@ fn render_onboarding() {
                 "Check authorization",
                 "Check subscription",
                 "Allow public access",
+                "Block agents",
+                "Allow local agents",
+                "Local agents can access Dot",
                 " seconds",
                 " minutes",
                 "Pause",
@@ -319,10 +322,9 @@ fn render_onboarding() {
                 "pairing" | "denied" => &["back", "restart"],
                 "subscription" => &["copy-subscription", "settings"],
                 "done" => &["finish", "confirmed"],
-                "active" => &["copy-agent", "block", "settings"],
+                "active" => &["copy-agent", "settings"],
                 "settings" | "settings-back" | "settings-bottom" => &[
                     "connected",
-                    "local",
                     "dot",
                     "scope",
                     "add-agent",

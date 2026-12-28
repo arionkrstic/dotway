@@ -506,15 +506,6 @@ impl Style {
             )))),
             AwaitSubscription | Subscribed | CloudOnly | AgentsActive | Expired => {
                 let mut bar = bar;
-                if matches!(s.state, AgentsActive) {
-                    bar = bar.child(item(self.button(
-                        "block",
-                        "Block agents",
-                        false,
-                        true,
-                        |s| s.send(Action::Permission(false)),
-                    )));
-                }
                 if !matches!(s.state, Expired) {
                     bar = bar.child(item(self.button(
                         "settings",
@@ -719,7 +710,7 @@ impl Style {
                 self.info(if s.health.failed {
                     "The request was rejected. Check the agent’s connection and try again."
                 } else {
-                    "Paste the prompt into your agent’s chat. Approve Dot Way there and keep the chat open while we check for Dot’s reply."
+                    "Paste the prompt into your agent’s chat and approve Dot Way. Keep the chat open for the reply."
                 })
                 .min_h(38.),
             )
@@ -881,8 +872,8 @@ impl Style {
                     .child(self.heading("Dot is ready!"));
                 if matches!(s.state, Subscribed) {
                     body = body
-                        .child(self.info("Local agents can message Dot and read their own Dot Way history. You choose separately whether Dot can access sessions or run tasks."))
-                        .child(self.button("next", "Allow local agents", true, true, |s| {
+                        .child(self.info("Connecting lets local agents message Dot and read their own bridge history. Session access and tasks are separate."))
+                        .child(self.button("next", "Connect an agent", true, true, |s| {
                             s.send(Action::Permission(true))
                         }));
                 } else {
