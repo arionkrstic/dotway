@@ -684,25 +684,36 @@ fn render_onboarding() {
             assert!(!json.contains("Client secret copied"));
             if scenario.starts_with("remote-") {
                 for forbidden in ["Bearer ", "mcp-local", "fixture-grant-"] {
-                    assert!(!json.contains(forbidden), "{stem:?}: unexpected {forbidden}");
+                    assert!(
+                        !json.contains(forbidden),
+                        "{stem:?}: unexpected {forbidden}"
+                    );
                 }
             }
             if scenario == "remote-setup" {
                 for required in [
                     dotway_desktop::REMOTE_MCP_URL,
                     "bearer-token",
-                    "session",
+                    "quit Dot Way",
                     "message Dot",
                     "own history",
                 ] {
                     assert!(json.contains(required), "{stem:?}: missing {required}");
                 }
-                for absent in ["Active grants", "Revoke", "Cancel"] {
+                for absent in ["Remote agents", "Revoke", "Cancel"] {
                     assert!(!json.contains(absent), "{stem:?}: unexpected {absent}");
                 }
             }
             if scenario == "remote-waiting" {
-                for required in ["Active grants", "Remote agent 1", "Waiting", "Revoke", "Cancel"] {
+                assert!(json.contains("Save the token"));
+                assert!(!json.contains("Paste the test prompt into chat"));
+                for required in [
+                    "Remote agents",
+                    "Remote agent 1",
+                    "Waiting",
+                    "Revoke",
+                    "Cancel",
+                ] {
                     assert!(json.contains(required), "{stem:?}: missing {required}");
                 }
                 assert!(!json.contains("Connection successful!"));
@@ -731,7 +742,7 @@ fn render_onboarding() {
                     "Copy test prompt",
                     "Copy access token",
                     "Copy server URL",
-                    "Active grants",
+                    "Remote agents",
                     "Revoke",
                     "copied",
                 ] {

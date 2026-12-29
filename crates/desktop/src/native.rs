@@ -183,13 +183,17 @@ impl Desktop {
     ) {
         self.remote_available = available;
         let live: std::collections::BTreeSet<&str> = raw.iter().map(|g| g.id.as_str()).collect();
-        self.remote_labels.retain(|id, _| live.contains(id.as_str()));
+        self.remote_labels
+            .retain(|id, _| live.contains(id.as_str()));
         let mut grants = Vec::with_capacity(raw.len());
         for entry in raw {
-            let number = *self.remote_labels.entry(entry.id.clone()).or_insert_with(|| {
-                self.next_remote_number = self.next_remote_number.saturating_add(1);
-                self.next_remote_number
-            });
+            let number = *self
+                .remote_labels
+                .entry(entry.id.clone())
+                .or_insert_with(|| {
+                    self.next_remote_number = self.next_remote_number.saturating_add(1);
+                    self.next_remote_number
+                });
             grants.push(RemoteGrant {
                 id: entry.id,
                 number,
@@ -213,17 +217,21 @@ impl Desktop {
         }
     }
     pub(crate) fn remote_setup_confirmed(&self) -> bool {
-        self.remote_setup_id.as_deref().is_some_and(|id| {
-            self.remote_grants
-                .iter()
-                .any(|g| g.id == id && g.confirmed)
-        })
+        self.remote_setup_id
+            .as_deref()
+            .is_some_and(|id| self.remote_grants.iter().any(|g| g.id == id && g.confirmed))
     }
     fn write_remote_url(
         &mut self,
         write: impl FnOnce(&mut Copies, Zeroizing<String>, bool) -> Result<(), ()>,
     ) -> Option<()> {
-        if write(&mut self.copies, Zeroizing::new(crate::REMOTE_MCP_URL.into()), false).is_ok() {
+        if write(
+            &mut self.copies,
+            Zeroizing::new(crate::REMOTE_MCP_URL.into()),
+            false,
+        )
+        .is_ok()
+        {
             self.notice = "Server URL copied.";
             Some(())
         } else {
@@ -243,7 +251,8 @@ impl Desktop {
         write: impl FnOnce(&mut Copies, Zeroizing<String>, bool) -> Result<(), ()>,
     ) -> Option<()> {
         let Some(token) = self.bridge.as_mut().and_then(|b| b.remote_token(id)) else {
-            self.notice = "This token isn’t available to copy again. Create a new one or revoke it.";
+            self.notice =
+                "This token isn’t available to copy again. Create a new one or revoke it.";
             return None;
         };
         if write(&mut self.copies, token, true).is_ok() {
@@ -335,7 +344,7 @@ impl Desktop {
         let prompt = remote_test_prompt(&key);
         if write(&mut self.copies, Zeroizing::new(prompt), false).is_ok() {
             self.remote_test = Some(key);
-            self.notice = "Test prompt copied.";
+            self.notice = "Test prompt copied. Send it in your agent’s chat.";
             Some(())
         } else {
             self.notice = "Couldn’t copy the test prompt. Try again.";
@@ -827,7 +836,12 @@ mod tests {
         ] {
             assert!(prompt.contains(required), "missing {required}");
         }
-        for forbidden in ["mcp-local", "Bearer ", "dotway-stdio", &format!("{}.", "a".repeat(64))] {
+        for forbidden in [
+            "mcp-local",
+            "Bearer ",
+            "dotway-stdio",
+            &format!("{}.", "a".repeat(64)),
+        ] {
             assert!(!prompt.contains(forbidden), "unexpected {forbidden}");
         }
     }
@@ -855,10 +869,16 @@ mod tests {
         assert_eq!(d.notice, "Server URL copied.");
 
         // First click dispatches one single-flight grant issuance.
-        assert!(d.request_or_copy_remote_token(|_, _, _| panic!("not issued yet")).is_none());
+        assert!(
+            d.request_or_copy_remote_token(|_, _, _| panic!("not issued yet"))
+                .is_none()
+        );
         assert!(d.remote_issuing);
         // Second click while issuing does NOT dispatch a duplicate.
-        assert!(d.request_or_copy_remote_token(|_, _, _| panic!("in flight")).is_none());
+        assert!(
+            d.request_or_copy_remote_token(|_, _, _| panic!("in flight"))
+                .is_none()
+        );
         assert_eq!(
             *events.borrow(),
             vec![Action::IssueRemoteAgent { attempt: 1 }]
@@ -910,7 +930,10 @@ mod tests {
             }),
             Some(())
         );
-        assert_eq!(d.notice, "Test prompt copied.");
+        assert_eq!(
+            d.notice,
+            "Test prompt copied. Send it in your agent’s chat."
+        );
         assert!(d.remote_test.is_some());
     }
 
@@ -936,17 +959,26 @@ mod tests {
             session: id.into(),
             confirmed,
         };
-        d.sync_remote(true, vec![status("grant-2", true), status("grant-1", false)]);
+        d.sync_remote(
+            true,
+            vec![status("grant-2", true), status("grant-1", false)],
+        );
         assert!(!d.remote_setup_confirmed());
         assert_eq!(
-            d.remote_grants.iter().map(|g| (g.id.as_str(), g.number, g.confirmed)).collect::<Vec<_>>(),
+            d.remote_grants
+                .iter()
+                .map(|g| (g.id.as_str(), g.number, g.confirmed))
+                .collect::<Vec<_>>(),
             vec![("grant-2", 1, true), ("grant-1", 2, false)]
         );
         // Order stays stable across polls.
         d.sync_remote(true, vec![status("grant-1", true), status("grant-2", true)]);
         assert!(d.remote_setup_confirmed());
         assert_eq!(
-            d.remote_grants.iter().map(|g| (g.id.as_str(), g.number)).collect::<Vec<_>>(),
+            d.remote_grants
+                .iter()
+                .map(|g| (g.id.as_str(), g.number))
+                .collect::<Vec<_>>(),
             vec![("grant-2", 1), ("grant-1", 2)]
         );
         // Finish opens Settings and clears setup state while leaving grants active.
@@ -957,7 +989,10 @@ mod tests {
         // Cancel on an unconfirmed grant revokes only that grant and navigates back.
         d.open_remote();
         d.remote_setup_id = Some("grant-3".into());
-        d.sync_remote(true, vec![status("grant-2", true), status("grant-3", false)]);
+        d.sync_remote(
+            true,
+            vec![status("grant-2", true), status("grant-3", false)],
+        );
         d.cancel_remote_setup();
         assert_eq!(d.settings_page, crate::settings::SettingsPage::Add);
         assert!(d.remote_setup_id.is_none());
@@ -972,7 +1007,10 @@ mod tests {
         events.borrow_mut().clear();
         d.open_remote();
         d.remote_available = false;
-        assert!(d.request_or_copy_remote_token(|_, _, _| panic!("must fail closed")).is_none());
+        assert!(
+            d.request_or_copy_remote_token(|_, _, _| panic!("must fail closed"))
+                .is_none()
+        );
         assert!(events.borrow().is_empty());
     }
 }

@@ -757,7 +757,7 @@ impl crate::view::Style {
         let mut section = col()
             .key("active-remote-grants")
             .gap(9.)
-            .child(text("Active grants").font(type_::TITLE).color(t.text))
+            .child(text("Remote agents").font(type_::TITLE).color(t.text))
             .child(list);
         if s.remote_grants.len() >= 2 {
             section = section.child(
@@ -783,15 +783,21 @@ impl crate::view::Style {
                 .child(self.heading("Connection successful!"))
                 .child(self.info("Your agent received Dot’s reply."))
                 .child(
-                    self.button("finish-remote", "Finish", true, true, Desktop::finish_remote)
-                        .h(48.),
+                    self.button(
+                        "finish-remote",
+                        "Finish",
+                        true,
+                        true,
+                        Desktop::finish_remote,
+                    )
+                    .h(48.),
                 );
         }
         let has_grant = s.remote_setup_id.is_some();
         if !s.remote_available && !has_grant && !s.remote_issuing {
-            let mut panel = col().gap(16.).child(self.info(
-                "Remote agents need an active relay connection.",
-            ));
+            let mut panel = col()
+                .gap(16.)
+                .child(self.info("Remote agents need an active relay connection."));
             if let Some(grants) = self.active_remote_grants(s) {
                 panel = panel.child(grants);
             }
@@ -839,7 +845,7 @@ impl crate::view::Style {
         } else if has_grant && s.remote_test.is_some() {
             "Waiting for Dot’s reply…"
         } else if has_grant && s.remote_copied {
-            "Token copied. Paste the test prompt into chat."
+            "Save the token, then copy the test prompt."
         } else if has_grant {
             "Copy the access token to finish connecting."
         } else {
@@ -848,7 +854,7 @@ impl crate::view::Style {
         let mut panel = col()
             .gap(12.)
             .child(self.info(
-                "It can message Dot and read its own history. Access lasts for this session only.",
+                "This agent can message Dot and read its own history until you disconnect or quit Dot Way.",
             ))
             .child(
                 col()
@@ -860,7 +866,7 @@ impl crate::view::Style {
                             .radius(10.)
                             .fill(t.card)
                             .gap(2.)
-                            .child(text("Server URL").font(type_::LABEL).color(t.text_secondary))
+                            .child(text("Add this MCP server in your agent").font(type_::LABEL).color(t.text_secondary))
                             .child(
                                 text(crate::REMOTE_MCP_URL)
                                     .font(type_::BODY)
@@ -1688,8 +1694,20 @@ mod tests {
         s.remote_available = true;
         let setup = style.settings(&s);
         assert!(find(&setup, "copy-remote-url").unwrap().cold.focus.enabled);
-        assert!(find(&setup, "copy-remote-token").unwrap().cold.focus.enabled);
-        assert!(!find(&setup, "copy-remote-prompt").unwrap().cold.focus.enabled);
+        assert!(
+            find(&setup, "copy-remote-token")
+                .unwrap()
+                .cold
+                .focus
+                .enabled
+        );
+        assert!(
+            !find(&setup, "copy-remote-prompt")
+                .unwrap()
+                .cold
+                .focus
+                .enabled
+        );
         assert!(find(&setup, "active-remote-grants").is_none());
         assert!(find(&setup, "cancel-remote").is_none());
 
@@ -1715,13 +1733,49 @@ mod tests {
         );
         let waiting = style.settings(&s);
         assert!(find(&waiting, "cancel-remote").unwrap().cold.focus.enabled);
-        assert!(find(&waiting, "copy-remote-prompt").unwrap().cold.focus.enabled);
-        assert!(find(&waiting, "copy-remote-token").unwrap().cold.focus.enabled);
+        assert!(
+            find(&waiting, "copy-remote-prompt")
+                .unwrap()
+                .cold
+                .focus
+                .enabled
+        );
+        assert!(
+            find(&waiting, "copy-remote-token")
+                .unwrap()
+                .cold
+                .focus
+                .enabled
+        );
         assert!(find(&waiting, "active-remote-grants").is_some());
-        assert!(find(&waiting, "revoke-remote-1").unwrap().cold.focus.enabled);
-        assert!(find(&waiting, "revoke-remote-2").unwrap().cold.focus.enabled);
-        assert!(find(&waiting, "revoke-all-remote").unwrap().cold.focus.enabled);
-        assert!(find(&waiting, "new-remote-grant").unwrap().cold.focus.enabled);
+        assert!(
+            find(&waiting, "revoke-remote-1")
+                .unwrap()
+                .cold
+                .focus
+                .enabled
+        );
+        assert!(
+            find(&waiting, "revoke-remote-2")
+                .unwrap()
+                .cold
+                .focus
+                .enabled
+        );
+        assert!(
+            find(&waiting, "revoke-all-remote")
+                .unwrap()
+                .cold
+                .focus
+                .enabled
+        );
+        assert!(
+            find(&waiting, "new-remote-grant")
+                .unwrap()
+                .cold
+                .focus
+                .enabled
+        );
 
         // Success view shows only Finish and checkmark, hiding prompt/token/revoke.
         s.sync_remote(
