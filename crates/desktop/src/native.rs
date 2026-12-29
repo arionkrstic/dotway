@@ -36,8 +36,28 @@ pub(crate) struct RemoteGrant {
     pub confirmed: bool,
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteClient {
+    #[default]
+    Other,
+    GrokBot,
+    Muse,
+}
+impl RemoteClient {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Other => "Remote agent",
+            Self::GrokBot => "Grok Bot",
+            Self::Muse => "Muse",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Desktop {
+    pub(crate) remote_client: RemoteClient,
+    pub(crate) remote_setup_copied: bool,
+    pub(crate) remote_clients: std::collections::BTreeMap<String, RemoteClient>,
     pub(crate) setup_test: Option<crate::catalog::Test>,
     pub(crate) remote_available: bool,
     pub(crate) remote_grants: Vec<RemoteGrant>,
@@ -96,9 +116,20 @@ fn fresh_uuid() -> String {
         &raw[20..]
     )
 }
-fn remote_test_prompt(request_id: &str) -> String {
+fn remote_test_prompt(client: RemoteClient, request_id: &str) -> String {
+    let auth = match client {
+        RemoteClient::GrokBot => {
+            "Use Grok Bot’s Dot Way connector with its saved Authorization header. Never ask for or display the header value in chat."
+        }
+        RemoteClient::Muse => {
+            "Use Muse’s Dot Way Custom Connector with its saved secret. Never ask for or display the token in chat."
+        }
+        RemoteClient::Other => {
+            "Use only the credential saved in this connector’s secure bearer-token field. Never ask for, print or paste a token in chat. If the connector is missing, guide me to add this URL and save the access token from Dot Way in that field without the bearer prefix."
+        }
+    };
     format!(
-        "Use the remote Dot Way MCP server at {} over Streamable HTTP with bearer authentication. Use only the credential saved in this connector’s secure bearer-token field. Never ask for, print or paste a token in chat. If the connector is missing, guide me to add this URL and save the access token from Dot Way in that field without the bearer prefix. Ask before changing settings and preserve other servers. If you can’t use this connection, stop and tell me what’s missing. Verify message_dot and bridge_receipt on this server. Call message_dot once with requestId {request_id} and ask Dot to return Connected via reply_to_app with the event’s original request_id. If pending, interrupted or already claimed, check bridge_receipt with that same requestId until final. Never resend. Show the final reply. This test only uses messaging and this connection’s own history.",
+        "Use the remote Dot Way MCP server at {} over Streamable HTTP with bearer authentication. {auth} Ask before changing settings and preserve other servers. If you can’t use this connection, stop and tell me what’s missing. Verify message_dot and bridge_receipt on this server. Call message_dot once with requestId {request_id} and ask Dot to return Connected via reply_to_app with the event’s original request_id. If pending, interrupted or already claimed, check bridge_receipt with that same requestId until final. Never resend. Show the final reply. This test only uses messaging and this connection’s own history.",
         crate::REMOTE_MCP_URL
     )
 }
@@ -157,6 +188,7 @@ impl Desktop {
     }
 
     pub(crate) fn leave_remote(&mut self) {
+        self.remote_setup_copied = false;
         if self.remote_issuing {
             let attempt = self.remote_attempt;
             self.remote_attempt = self.remote_attempt.saturating_add(1);
@@ -184,6 +216,8 @@ impl Desktop {
     ) {
         self.remote_available = available;
         let live: std::collections::BTreeSet<&str> = raw.iter().map(|g| g.id.as_str()).collect();
+        self.remote_clients
+            .retain(|id, _| live.contains(id.as_str()));
         self.remote_labels
             .retain(|id, _| live.contains(id.as_str()));
         let mut grants = Vec::with_capacity(raw.len());
@@ -226,17 +260,29 @@ impl Desktop {
         &mut self,
         write: impl FnOnce(&mut Copies, Zeroizing<String>, bool) -> Result<(), ()>,
     ) -> Option<()> {
-        if write(
-            &mut self.copies,
-            Zeroizing::new(crate::REMOTE_MCP_URL.into()),
-            false,
-        )
-        .is_ok()
-        {
-            self.notice = "Server URL copied.";
+        let muse = self.remote_client == RemoteClient::Muse;
+        let value = if muse {
+            format!(
+                "Muse, create a Custom Connector named Dot Way using remote MCP over Streamable HTTP at {}. Ask for my approval first. Use a secure form for a raw token, never chat. Store it as a connector secret and set the Authorization header to Bearer followed by a space and the token, only for this endpoint. Never display or log it. If secure credentials or remote MCP are unsupported, stop and tell me. Wait for my test prompt before messaging Dot.",
+                crate::REMOTE_MCP_URL
+            )
+        } else {
+            crate::REMOTE_MCP_URL.into()
+        };
+        if write(&mut self.copies, Zeroizing::new(value), false).is_ok() {
+            self.remote_setup_copied = true;
+            self.notice = if muse {
+                "Setup prompt copied."
+            } else {
+                "Server URL copied."
+            };
             Some(())
         } else {
-            self.notice = "Couldn’t copy the server URL. Try again.";
+            self.notice = if muse {
+                "Couldn’t copy the setup prompt. Try again."
+            } else {
+                "Couldn’t copy the server URL. Try again."
+            };
             None
         }
     }
@@ -251,14 +297,25 @@ impl Desktop {
         id: &str,
         write: impl FnOnce(&mut Copies, Zeroizing<String>, bool) -> Result<(), ()>,
     ) -> Option<()> {
-        let Some(token) = self.bridge.as_mut().and_then(|b| b.remote_token(id)) else {
+        let Some(mut token) = self.bridge.as_mut().and_then(|b| b.remote_token(id)) else {
             self.notice =
                 "This token isn’t available to copy again. Create a new one or revoke it.";
             return None;
         };
+        let header = self.remote_client == RemoteClient::GrokBot;
+        if header {
+            let mut value = Zeroizing::new(String::with_capacity(7 + token.len()));
+            value.push_str("Bearer ");
+            value.push_str(&token);
+            token = value;
+        }
         if write(&mut self.copies, token, true).is_ok() {
             self.remote_copied = true;
-            self.notice = "Access token copied.";
+            self.notice = if header {
+                "Header value copied."
+            } else {
+                "Access token copied."
+            };
             Some(())
         } else {
             self.remote_copied = false;
@@ -310,6 +367,7 @@ impl Desktop {
         self.remote_issuing = false;
         match result {
             Ok(id) => {
+                self.remote_clients.insert(id.clone(), self.remote_client);
                 self.remote_setup_id = Some(id.clone());
                 if !self.remote_setup_confirmed() {
                     self.copy_remote_token_by_id(&id, write);
@@ -342,7 +400,7 @@ impl Desktop {
             return None;
         }
         let key = self.remote_test.clone().unwrap_or_else(fresh_uuid);
-        let prompt = remote_test_prompt(&key);
+        let prompt = remote_test_prompt(self.remote_client, &key);
         if write(&mut self.copies, Zeroizing::new(prompt), false).is_ok() {
             self.remote_test = Some(key);
             self.notice = "Test prompt copied. Send it in your agent’s chat.";
@@ -825,7 +883,7 @@ mod tests {
         );
         let req_id = fresh_uuid();
         assert_eq!(req_id.len(), 36);
-        let prompt = remote_test_prompt(&req_id);
+        let prompt = remote_test_prompt(RemoteClient::Other, &req_id);
         for required in [
             req_id.as_str(),
             crate::REMOTE_MCP_URL,
@@ -847,6 +905,62 @@ mod tests {
             &format!("{}.", "a".repeat(64)),
         ] {
             assert!(!prompt.contains(forbidden), "unexpected {forbidden}");
+        }
+    }
+
+    #[test]
+    fn hosted_credentials_and_prompts_match_connector_fields() {
+        for client in [RemoteClient::GrokBot, RemoteClient::Muse] {
+            let mut d = Desktop {
+                remote_client: client,
+                bridge: Some(Box::new(RemoteFixture {
+                    events: Default::default(),
+                    tokens: Rc::new(RefCell::new(std::collections::BTreeMap::from([(
+                        "test".into(),
+                        Zeroizing::new("fixture-secret".into()),
+                    )]))),
+                })),
+                ..Default::default()
+            };
+            d.write_remote_url(|_, value, sensitive| {
+                assert!(!sensitive && value.contains(crate::REMOTE_MCP_URL));
+                if client == RemoteClient::Muse {
+                    assert!(
+                        value.contains("secure form")
+                            && value.contains("Authorization")
+                            && !value.contains("fixture-secret")
+                    );
+                } else {
+                    assert_eq!(value.as_str(), crate::REMOTE_MCP_URL);
+                }
+                Ok(())
+            })
+            .unwrap();
+            d.copy_remote_token_by_id("test", |_, value, sensitive| {
+                assert!(sensitive);
+                assert_eq!(
+                    value.as_str(),
+                    if client == RemoteClient::GrokBot {
+                        "Bearer fixture-secret"
+                    } else {
+                        "fixture-secret"
+                    }
+                );
+                Ok(())
+            })
+            .unwrap();
+            let prompt = remote_test_prompt(client, "test-id");
+            for item in [
+                client.name(),
+                crate::REMOTE_MCP_URL,
+                "test-id",
+                "message_dot",
+                "bridge_receipt",
+                "Never resend",
+            ] {
+                assert!(prompt.contains(item));
+            }
+            assert!(!prompt.contains("fixture-secret") && !prompt.contains("stdio"));
         }
     }
 
@@ -1021,6 +1135,7 @@ mod tests {
 
 fn settings_scene(s: &mut Desktop) {
     if rune::is_headless() {
+        s.remote_available = true;
         s.settings = true;
         s.finished = true;
         s.gateway = "bridge.example.org".into();

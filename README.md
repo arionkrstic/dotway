@@ -46,6 +46,13 @@ To add another agent, open **Settings → Connect another agent**.
 
 Dot Way v0.2.4 and later support clients that accept a remote MCP server over Streamable HTTP with bearer authentication. Choose **Settings → Connect another agent → Remote agent**. Copy the server URL into the client’s MCP settings, then save the access token in its secure bearer-token field. Never paste the token into chat. Copy the test prompt into the agent’s chat and choose **Finish** once Dot Way confirms the reply.
 
+In source builds, **Connect another agent → Remote** also has guided setup for two hosted services, separate from Grok Build and Muse Code:
+
+- **Grok Bot:** In Connect apps, add a custom Remote HTTPS connector. Paste the server URL and add an `Authorization` header. **Copy header value** includes `Bearer `, so paste it as-is.
+- **Muse:** Send **Copy setup prompt** to Muse to request a Custom Connector. Enter the raw token only if Muse offers a secure credential form. Stop if your account lacks secure remote MCP support.
+
+Save the connector, then send the test prompt in the hosted service. Keep Dot Way running and connected on your computer.
+
 Each remote agent can message Dot and read its own bridge history. Revoke access individually, or disconnect or quit Dot Way to expire all remote tokens.
 
 ## Try both directions

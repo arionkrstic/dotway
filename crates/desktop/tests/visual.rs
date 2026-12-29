@@ -101,6 +101,16 @@ fn render_onboarding() {
             r#"[{"t":0.2,"type":"tap","key":"add-agent"},{"t":0.65,"type":"tap","key":"client-muse"}]"#,
         ),
         (
+            "hosted-muse",
+            "secure form",
+            r#"[{"t":0.2,"type":"tap","key":"add-agent"},{"t":0.65,"type":"tap","key":"client-muse-hosted"}]"#,
+        ),
+        (
+            "grok-bot",
+            "Authorization",
+            r#"[{"t":0.2,"type":"tap","key":"add-agent"},{"t":0.65,"type":"tap","key":"client-grok-bot"}]"#,
+        ),
+        (
             "grok",
             "Grok Build",
             r#"[{"t":0.2,"type":"tap","key":"add-agent"},{"t":0.65,"type":"tap","key":"client-grok"}]"#,
@@ -224,6 +234,8 @@ fn render_onboarding() {
                     | "add"
                     | "scope"
                     | "muse"
+                    | "hosted-muse"
+                    | "grok-bot"
                     | "grok"
                     | "agent-back"
                     | "remote-setup"
@@ -272,6 +284,8 @@ fn render_onboarding() {
                             | "add"
                             | "scope"
                             | "muse"
+                            | "hosted-muse"
+                            | "grok-bot"
                             | "grok"
                             | "agent-back"
                             | "remote-back"
@@ -388,8 +402,10 @@ fn render_onboarding() {
                     "client-pi",
                     "client-other",
                     "client-remote",
+                    "client-grok-bot",
+                    "client-muse-hosted",
                 ],
-                "remote-setup" => &[
+                "remote-setup" | "hosted-muse" | "grok-bot" => &[
                     "back",
                     "copy-remote-url",
                     "copy-remote-token",

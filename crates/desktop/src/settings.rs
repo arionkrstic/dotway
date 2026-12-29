@@ -1,4 +1,5 @@
 use super::*;
+use crate::native::RemoteClient;
 #[cfg(any(windows, test))]
 mod login;
 
@@ -548,6 +549,11 @@ impl crate::view::Style {
             .on_press(move |s: &mut Desktop| {
                 if page == SettingsPage::Remote {
                     s.open_remote();
+                    s.remote_client = match key {
+                        "client-grok-bot" => RemoteClient::GrokBot,
+                        "client-muse-hosted" => RemoteClient::Muse,
+                        _ => RemoteClient::Other,
+                    };
                 } else {
                     s.settings_page = page;
                     s.notice = "";
@@ -572,7 +578,7 @@ impl crate::view::Style {
             SettingsPage::Add => "Connect another agent",
             SettingsPage::Scope => "Session access",
             SettingsPage::Client(agent) => agent.name(),
-            SettingsPage::Remote => "Remote agent",
+            SettingsPage::Remote => s.remote_client.name(),
         };
         let mut header = row().center_y().child(
             text(title)
@@ -607,10 +613,24 @@ impl crate::view::Style {
         }
     }
     fn choose_agent(&self, s: &Desktop) -> El {
-        if !s.health.local || s.health.adapters.is_none() {
-            return self.info("Return to Settings and check the bridge connection.");
+        let section = |title: &'static str, group: El| {
+            col()
+                .gap(9.)
+                .child(text(title).font(type_::TITLE).color(self.t.text))
+                .child(group)
+        };
+        let mut remote = col().radius(10.).fill(self.t.card);
+        for (key, client) in [
+            ("client-grok-bot", RemoteClient::GrokBot),
+            ("client-muse-hosted", RemoteClient::Muse),
+            ("client-remote", RemoteClient::Other),
+        ] {
+            remote = remote.child(self.settings_link(key, client.name(), SettingsPage::Remote));
         }
-        let mut panel = col().gap(18.);
+        let mut panel = col().gap(18.).child(section("Remote", remote));
+        if !s.health.local || s.health.adapters.is_none() {
+            return panel;
+        }
         for tested in [false, true] {
             let mut group = col().radius(10.).fill(self.t.card);
             let mut any = false;
@@ -624,29 +644,15 @@ impl crate::view::Style {
                     ));
                 }
             }
-            if !tested {
-                any = true;
-                group = group.child(self.settings_link(
-                    "client-remote",
-                    "Remote agent",
-                    SettingsPage::Remote,
-                ));
-            }
             if any {
-                panel = if tested {
-                    panel.child(
-                        col()
-                            .gap(9.)
-                            .child(
-                                text("Previously tested")
-                                    .font(type_::TITLE)
-                                    .color(self.t.text),
-                            )
-                            .child(group),
-                    )
-                } else {
-                    panel.child(group)
-                };
+                panel = panel.child(section(
+                    if tested {
+                        "Previously tested"
+                    } else {
+                        "On this computer"
+                    },
+                    group,
+                ));
             }
         }
         panel
@@ -710,7 +716,8 @@ impl crate::view::Style {
         let mut list = col().radius(10.).fill(t.card);
         for grant in &s.remote_grants {
             let id = grant.id.clone();
-            let title = format!("Remote agent {}", grant.number);
+            let client = s.remote_clients.get(&grant.id).copied().unwrap_or_default();
+            let title = format!("{} {}", client.name(), grant.number);
             let revoke_label = format!("Revoke {title}");
             let status = if grant.confirmed {
                 "Confirmed"
@@ -803,18 +810,36 @@ impl crate::view::Style {
             }
             return panel;
         }
+        let muse = s.remote_client == RemoteClient::Muse;
+        let grok = s.remote_client == RemoteClient::GrokBot;
+        let instructions = match s.remote_client {
+            RemoteClient::GrokBot => {
+                "Open Connect apps → Add a custom connector. Choose Remote HTTPS and paste the server URL."
+            }
+            RemoteClient::Muse => "Send the setup prompt to Muse.",
+            RemoteClient::Other => "Add this MCP server in your agent",
+        };
+        let first = (muse || grok) && !has_grant && !s.remote_setup_copied;
         let mut copy_url = self
             .button(
                 "copy-remote-url",
-                "Copy server URL",
-                false,
+                if muse {
+                    "Copy setup prompt"
+                } else {
+                    "Copy server URL"
+                },
+                first,
                 true,
                 Desktop::copy_remote_url,
             )
-            .h(44.);
-        copy_url = copy_url.fill(t.card);
+            .h(48.);
+        if !first {
+            copy_url = copy_url.fill(t.card);
+        }
         let token_label = if s.remote_issuing {
             "Creating access token…"
+        } else if grok {
+            "Copy header value"
         } else {
             "Copy access token"
         };
@@ -823,12 +848,12 @@ impl crate::view::Style {
             .button(
                 "copy-remote-token",
                 token_label,
-                !has_grant,
+                !has_grant && !first,
                 token_enabled,
                 Desktop::copy_remote_token,
             )
             .h(48.);
-        if has_grant && token_enabled {
+        if (has_grant || first) && token_enabled {
             copy_token = copy_token.fill(t.card);
         }
         let copy_prompt = self
@@ -845,9 +870,13 @@ impl crate::view::Style {
         } else if has_grant && s.remote_test.is_some() {
             "Waiting for Dot’s reply…"
         } else if has_grant && s.remote_copied {
-            "Save the token, then copy the test prompt."
+            if grok || muse {
+                "Save the connector, then copy the test prompt."
+            } else {
+                "Save the token, then copy the test prompt."
+            }
         } else if has_grant {
-            "Copy the access token to finish connecting."
+            "Copy your credential to finish connecting."
         } else {
             "We’ll check when this agent receives Dot’s reply."
         };
@@ -866,7 +895,7 @@ impl crate::view::Style {
                             .radius(10.)
                             .fill(t.card)
                             .gap(2.)
-                            .child(text("Add this MCP server in your agent").font(type_::LABEL).color(t.text_secondary))
+                            .child(text(instructions).font(type_::LABEL).color(t.text_secondary).wrap())
                             .child(
                                 text(crate::REMOTE_MCP_URL)
                                     .font(type_::BODY)
@@ -880,7 +909,11 @@ impl crate::view::Style {
                 col()
                     .gap(6.)
                     .child(self.info(
-                        "Paste the token into your agent’s bearer-token setting. Keep it out of chat.",
+                        match s.remote_client {
+                            RemoteClient::GrokBot => "Paste the full value in the Authorization header. Keep it out of chat.",
+                            RemoteClient::Muse => "Paste the token only in Muse’s secure form. Never send it in chat.",
+                            RemoteClient::Other => "Paste the token into your agent’s bearer-token setting. Keep it out of chat.",
+                        },
                     ))
                     .child(copy_token),
             )
@@ -1074,7 +1107,10 @@ impl crate::view::Style {
                     |s, on| s.send(Action::Files(on)),
                 ));
             }
-            if h.local && h.adapters.is_some() {
+            if (h.local && h.adapters.is_some())
+                || s.remote_available
+                || !s.remote_grants.is_empty()
+            {
                 controls = controls.child(self.settings_link(
                     "add-agent",
                     "Connect another agent",
@@ -1681,13 +1717,19 @@ mod tests {
             t,
             spring: rune::Spring::NONE,
         };
-        // Picker row sits directly after Another MCP client.
+        // Hosted services must not alias their local coding clients.
         s.settings_page = SettingsPage::Add;
         let picker = style.settings(&s);
-        let group = &picker.children[1].children[0];
-        let keys: Vec<_> = group.children.iter().filter_map(El::key_ref).collect();
-        let other = keys.iter().position(|k| *k == "client-other").unwrap();
-        assert_eq!(keys.get(other + 1), Some(&"client-remote"));
+        for key in [
+            "client-grok-bot",
+            "client-muse-hosted",
+            "client-grok",
+            "client-muse",
+            "client-remote",
+            "client-other",
+        ] {
+            assert!(find(&picker, key).is_some(), "missing {key}");
+        }
 
         // Guided setup before issuing a grant: Copy test prompt stays disabled until grant exists.
         s.settings_page = SettingsPage::Remote;
