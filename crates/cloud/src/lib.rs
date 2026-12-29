@@ -13,7 +13,10 @@ use base64::{
 use chrono::Utc;
 use dotway_agents::Attachment;
 use files::Exchange;
-pub use routes::{Host, Ipc, Protocol, stdio, wait_reply};
+pub use routes::{
+    AGENT_MCP_MAX_BODY, AGENT_MCP_RATE_LIMIT, AGENT_MCP_RATE_WINDOW_MS, AgentCredential,
+    AgentCredentialStatus, Host, Ipc, Protocol, stdio, wait_reply,
+};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 use subtle::ConstantTimeEq;
 use url::Url;
@@ -236,10 +239,32 @@ pub struct BridgeHealth {
     pub stage: u8,
     pub failed: bool,
 }
+struct AgentClient {
+    profile: String,
+    session: String,
+    active: Arc<AtomicBool>,
+    confirmed: Arc<AtomicBool>,
+    window_start: i64,
+    requests: u32,
+}
+#[derive(Default)]
+struct AgentState {
+    clients: BTreeMap<String, AgentClient>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentMcpError {
+    Unauthorized,
+    RateLimited,
+    TooLarge,
+    BadRequest,
+    Unavailable,
+}
 struct Inner {
     file_access: std::sync::atomic::AtomicBool,
     local_access: std::sync::atomic::AtomicBool,
     dot_access: std::sync::atomic::AtomicBool,
+    agent_access: std::sync::atomic::AtomicBool,
+    agents: Mutex<AgentState>,
     config: Config,
     db: Mutex<(Connection, Option<(i64, Ledger)>)>,
     routes: Mutex<std::sync::Weak<routes::Routes>>,
@@ -272,6 +297,8 @@ impl Cloud {
             file_access: std::sync::atomic::AtomicBool::new(false),
             local_access: std::sync::atomic::AtomicBool::new(true),
             dot_access: std::sync::atomic::AtomicBool::new(true),
+            agent_access: AtomicBool::new(false),
+            agents: Mutex::default(),
             config,
             db: Mutex::new((db, None)),
             routes: Mutex::default(),
@@ -446,6 +473,7 @@ impl Cloud {
     }
     pub fn disconnect(&self) -> Result<()> {
         self.set_file_access(false);
+        self.set_agent_access(false);
         let routes = self.0.routes.lock().map_err(|_| Error::Storage)?.upgrade();
         self.update(|l| {
             if let Some(routes) = routes {

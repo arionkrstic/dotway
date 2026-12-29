@@ -8,6 +8,7 @@ pub struct Server {
     policy: Permissions,
     initialized: bool,
     ready: bool,
+    advertise_files: bool,
 }
 // Buffer a complete replay before changing the active session or writing any frames.
 fn chunk(out: &mut Vec<u8>, session: &str, kind: &str, text: &str) -> Result<()> {
@@ -125,6 +126,22 @@ impl Server {
             policy,
             initialized: false,
             ready: false,
+            advertise_files: true,
+        }
+    }
+    /// Stateless MCP entry for one-request HTTP calls. The caller still binds a
+    /// fixed [Scope]; file transfers are never advertised or enabled.
+    pub fn remote_mcp(scope: Scope, policy: Permissions) -> Self {
+        Self {
+            mode: Mode::Mcp(scope),
+            policy: Permissions {
+                send: policy.send,
+                history: policy.history,
+                ..Permissions::default()
+            },
+            initialized: false,
+            ready: true,
+            advertise_files: false,
         }
     }
     pub fn acp(binding: Binding, policy: Permissions) -> Self {
@@ -133,6 +150,7 @@ impl Server {
             policy,
             initialized: false,
             ready: false,
+            advertise_files: false,
         }
     }
     pub fn stdio(self, dot: &dyn Dot, ledger: &dyn Ledger) -> Result<()> {
@@ -311,6 +329,7 @@ impl Server {
         }
         require(self.ready)?;
         let policy = self.policy;
+        let advertise_files = self.advertise_files;
         match &mut self.mode {
             Mode::Mcp(scope) => match m {
                 "ping" => Ok(json!({})),
@@ -318,19 +337,27 @@ impl Server {
                     let mut tools = vec![];
                     if policy.send {
                         // The client can cache this schema. Check consent on each call instead.
+                        let mut input_schema = json!({
+                            "type": "object",
+                            "properties": {
+                                "requestId": {"type":"string","minLength":1},
+                                "text": {"type":"string","minLength":1}
+                            },
+                            "required": ["requestId","text"],
+                            "additionalProperties": false
+                        });
+                        if advertise_files {
+                            input_schema["properties"]["files"] = Attachment::schema();
+                        }
+                        let description = if advertise_files {
+                            "Send once to the bound Dot session. Keep the original requestId. After a timeout, blocker or first answer, do not resend or change keys; check bridge_receipt if permitted. Only include files explicitly selected for sharing, with Share files with Dot enabled."
+                        } else {
+                            "Send once to the bound Dot session. Keep the original requestId. After a timeout, blocker or first answer, do not resend or change keys; check bridge_receipt if permitted."
+                        };
                         tools.push(json!({
                             "name": "message_dot",
-                            "description": "Send once to the bound Dot session. Keep the original requestId. After a timeout, blocker or first answer, do not resend or change keys; check bridge_receipt if permitted. Only include files explicitly selected for sharing, with Share files with Dot enabled.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "requestId": {"type":"string","minLength":1},
-                                    "text": {"type":"string","minLength":1},
-                                    "files": Attachment::schema()
-                                },
-                                "required": ["requestId","text"],
-                                "additionalProperties": false
-                            }
+                            "description": description,
+                            "inputSchema": input_schema
                         }));
                     }
                     if policy.history {
@@ -1329,6 +1356,83 @@ mod tests {
                 &mut Vec::new()
             ),
             Err(Error::Invalid)
+        );
+    }
+
+    #[test]
+    fn remote_mcp_is_ready_without_handshake_and_hides_files() {
+        let db = Fake::default();
+        let scope = Scope {
+            binding: Binding {
+                owner: "owner".into(),
+                agent: "agent".into(),
+                cwd: std::env::temp_dir(),
+            },
+            session: "s".into(),
+        };
+        let policy = Permissions {
+            send: true,
+            history: true,
+            launch: true,
+            create: true,
+            ..Permissions::default()
+        };
+        let mut server = Server::remote_mcp(scope.clone(), policy);
+        let mut out = Vec::new();
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+        server
+            .serve_frames(&db, &db, format!("{init}\n").as_bytes(), &mut out)
+            .unwrap();
+        assert_eq!(
+            frame(&mut out.as_slice()).unwrap().unwrap()["result"]["protocolVersion"],
+            "2025-06-18"
+        );
+        let list = json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}});
+        let mut out = Vec::new();
+        server
+            .serve_frames(&db, &db, format!("{list}\n").as_bytes(), &mut out)
+            .unwrap();
+        let list = frame(&mut out.as_slice()).unwrap().unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let names: Vec<_> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "message_dot",
+                "bridge_receipt",
+                "bridge_history",
+                "bridge_search"
+            ]
+        );
+        assert!(
+            tools[0]["inputSchema"]["properties"]
+                .get("files")
+                .is_none()
+        );
+        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"message_dot","arguments":{"requestId":"r","text":"hi","files":[{"name":"a.txt","mimeType":"text/plain","data":"YQ=="}]}}});
+        let mut out = Vec::new();
+        server
+            .serve_frames(&db, &db, format!("{call}\n").as_bytes(), &mut out)
+            .unwrap();
+        assert_eq!(
+            frame(&mut out.as_slice()).unwrap().unwrap()["error"]["code"],
+            -32003
+        );
+        assert_eq!(db.claims.get(), 0);
+
+        let mut fresh = Server::remote_mcp(scope, policy);
+        let mut out = Vec::new();
+        let history = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bridge_history","arguments":{"limit":1}}});
+        fresh
+            .serve_frames(&db, &db, format!("{history}\n").as_bytes(), &mut out)
+            .unwrap();
+        let history = frame(&mut out.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            history["result"]["structuredContent"]["records"],
+            json!(["record"])
         );
     }
 }

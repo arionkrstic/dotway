@@ -20,7 +20,8 @@ impl Cloud {
             .route("/authorize", get(authorize))
             .route("/token", post(token))
             .route("/mcp", post(mcp))
-            .layer(DefaultBodyLimit::max(131072))
+            .route("/agent/mcp", post(agent_mcp))
+            .layer(DefaultBodyLimit::max(AGENT_MCP_MAX_BODY))
             .with_state(self.clone())
     }
     /// Pass port 0 to let the OS select a free loopback port.
@@ -235,6 +236,47 @@ async fn token(State(c): State<Cloud>, headers: HeaderMap, Form(t): Form<Token>)
         _ => invalid(),
     }
 }
+async fn agent_mcp(State(c): State<Cloud>, h: HeaderMap, body: String) -> Response {
+    if h.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let unauthorized = || {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response()
+    };
+    if body.len() > AGENT_MCP_MAX_BODY {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let mut values = h.get_all(header::AUTHORIZATION).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return unauthorized();
+    };
+    let Some(token) = value
+        .to_str()
+        .ok()
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_owned)
+    else {
+        return unauthorized();
+    };
+    match spawn_blocking(move || c.agent_mcp(&token, body.as_bytes())).await {
+        Ok(Ok(Some(v))) => Json(v).into_response(),
+        Ok(Ok(None)) => StatusCode::ACCEPTED.into_response(),
+        Ok(Err(AgentMcpError::Unauthorized)) => unauthorized(),
+        Ok(Err(AgentMcpError::RateLimited)) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "60")],
+        )
+            .into_response(),
+        Ok(Err(AgentMcpError::TooLarge)) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Ok(Err(AgentMcpError::BadRequest)) => StatusCode::BAD_REQUEST.into_response(),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 async fn mcp(State(c): State<Cloud>, h: HeaderMap, Json(v): Json<Value>) -> Response {
     if h.get_all(header::ORIGIN)
         .iter()

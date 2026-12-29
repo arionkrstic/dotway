@@ -10,6 +10,14 @@ const metadata = '/.well-known/oauth-protected-resource';
 const scopes_supported = ['events:read', 'messages:reply', 'agents:act'];
 const challenge = 'Bearer resource_metadata="' + origin + metadata + '/mcp", scope="events:read messages:reply"';
 const deviceId = /^[a-f0-9]{64}$/;
+const bearerToken = /^Bearer ([a-f0-9]{64})\.([A-Za-z0-9_-]{43})$/;
+const jsonContentType = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i;
+const enrolled = (env, id) => env.ENROLLMENT === 'open' || Boolean(env.ENROLLMENT?.split(',').includes(id));
+
+async function sha256Hex(value) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
+}
 
 function discovery(path) {
   if (path === metadata || path === metadata + '/mcp')
@@ -35,6 +43,22 @@ function client(params, auth, token) {
   }
   if (token ? !params.get('client_secret') : params.has('client_secret')) return;
   return params.get('client_id');
+}
+
+function validJsonDepth(text, max = 64) {
+  let depth = 0, inString = false, escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') inString = true;
+    else if (ch === '{' || ch === '[') {
+      if (++depth > max) return false;
+    } else if (ch === '}' || ch === ']') depth--;
+  }
+  return true;
 }
 
 async function readBody(stream) {
@@ -64,7 +88,8 @@ export default {
       const info = discovery(path);
       if (info) return info;
     }
-    if (!transport && !(get && path === '/authorize') && !(post && ['/token','/mcp'].includes(path))) return fail(404);
+    if (get && path === '/agent/mcp') return new Response(null, {status:405, headers:{...safe, allow:'POST'}});
+    if (!transport && !(get && path === '/authorize') && !(post && ['/token','/mcp','/agent/mcp'].includes(path))) return fail(404);
     const headers = {};
     for (const name of ['content-type','authorization','origin']) {
       const value = req.headers.get(name);
@@ -78,12 +103,28 @@ export default {
       device = transport[1];
       if (path !== '/connect' && (upgrade !== null || auth !== undefined)) return fail(400);
     } else if (path === '/mcp') {
-      const match = /^Bearer ([a-f0-9]{64})\.([\w-]{43})$/.exec(auth);
+      const match = typeof auth === 'string' ? bearerToken.exec(auth) : null;
       if (!match) return new Response(null, {status:401, headers:{...safe,'www-authenticate':challenge}});
       device = match[1];
       headers.authorization = 'Bearer ' + match[2];
+    } else if (path === '/agent/mcp') {
+      if (headers.origin !== undefined) return fail(403);
+      const match = typeof auth === 'string' ? bearerToken.exec(auth) : null;
+      if (!match) return fail(401);
+      device = match[1];
+      headers.authorization = 'Bearer ' + match[2];
     }
-    if (post) {
+    if (path === '/agent/mcp') {
+      if (!enrolled(env, device)) return fail(403);
+      if (await sha256Hex(headers.authorization.slice(7)) === device) return fail(401);
+      if (typeof headers['content-type'] !== 'string' || !jsonContentType.test(headers['content-type'])) return fail(415);
+      try { body = await readBody(req.body); } catch { return fail(400); }
+      if (body === null) return fail(413);
+      if (!validJsonDepth(body)) return fail(400);
+      let parsed;
+      try { parsed = JSON.parse(body); } catch { return fail(400); }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return fail(400);
+    } else if (post) {
       try { body = await readBody(req.body); } catch { return fail(400); }
       if (body === null) return fail(413);
     }
@@ -92,14 +133,12 @@ export default {
       device = client(post ? new URLSearchParams(body) : url.searchParams, auth, post);
       if (!deviceId.test(device)) return fail(400);
     }
-    if (env.ENROLLMENT !== 'open' && !env.ENROLLMENT?.split(',').includes(device)) return fail(403);
+    if (!enrolled(env, device)) return fail(403);
     const stub = () => env.DEVICES.get(env.DEVICES.idFromName(device));
     if (path === '/connect') {
       const token = /^Device ([\w-]{43})$/.exec(auth)?.[1];
       if (upgrade?.toLowerCase() !== 'websocket' || !token || req.headers.has('origin')) return fail(403);
-      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
-      const id = Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
-      if (id !== device) return fail(403);
+      if (await sha256Hex(token) !== device) return fail(403);
       return stub().fetch('https://device/connect', {headers:{Upgrade:'websocket'}});
     }
     return stub().fetch('https://device/request', {
@@ -123,6 +162,7 @@ function response(frame, {status, body, headers}) {
         || result.searchParams.getAll('state').length !== 1 || result.searchParams.get('state') !== request.searchParams.get('state')) return fail(502);
     out.location = result.href;
   } else if (![200,202].includes(status) && (status < 400 || status > 599)) return fail(502);
+  if (frame.path === '/agent/mcp' && status === 202 && body === '') return new Response(null, {status:202, headers:safe});
   if (status === 401 && frame.path === '/mcp') out['www-authenticate'] = challenge;
   if (frame.path === '/token' && status < 300) {
     const token = JSON.parse(body);

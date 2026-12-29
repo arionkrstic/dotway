@@ -58,6 +58,10 @@ with injected buffered input and output. Pass a [Dot] and [Ledger] implementatio
 One server per connection. Newline-delimited JSON-RPC 2.0, 1 MiB for regular frames, up to 36 MiB for attachment frames (25 MiB decoded per message);
 malformed JSON or oversized frames terminate the stream. Keep stdout protocol-only.
 
+- [Server::remote_mcp] is the stateless, one-request variant for HTTP
+  backends: it is ready without a prior handshake, keeps only the `send` and
+  `history` permissions, and never advertises file transfer. The parent still
+  binds the fixed [Scope] and implements [Dot] and [Ledger].
 - [Server::mcp] binds one trusted [Scope]. After initialize and
   notifications/initialized, tools/list exposes only allowed tools. tools/call
   accepts `message_dot {requestId, text, files?}` (send) or `bridge_history {limit}`

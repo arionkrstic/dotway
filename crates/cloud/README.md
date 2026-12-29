@@ -15,6 +15,43 @@ From the workspace root with dependencies cached, use `cargo test --offline -p d
 - `receive(&session)` claims progress/final messages only for that origin. Call `close_session` when a binding becomes stale. Independently poll `receive_push(channel)` for owner inbox data, never instructions or automatic dispatch. Claims are durable and at most once: a crash after claim can lose presentation, not replay an action. No native chat history.
 - The encrypted snapshot is read in full and rewritten on change. Intended for small pilot ledgers only; no compaction or automatic deletion. Keep the database and key together across restarts; do not roll back to an old snapshot. No live account or external callback testing.
 
+## Remote agent-facing MCP (opt in)
+
+Remote agent access is separate from Dot OAuth and is disabled by default. The
+endpoint is `POST /agent/mcp`; `GET /agent/mcp` returns 405. It accepts one
+`Authorization: Bearer <43 base64url characters>` value. On the shared relay,
+the device prefix is removed before the request reaches this endpoint, so the
+cloud sees only the raw 43-character credential.
+
+- `Cloud::set_agent_access(bool)` / `Cloud::agent_access_enabled()` and the
+  equivalent `Host` methods (alias `set_remote_access` / `remote_access_enabled`)
+  control the switch. The default is off. Turning it off revokes every
+  credential. Remote requests also require `local_access` and the bound
+  profile's normal checks.
+- `Cloud::issue_agent_credential(profile: &str) -> Result<AgentCredential>`
+  requires the switch and an authorized profile with a channel and at least one
+  of `dot.send` or `dot.history`. It returns a random credential that is scoped
+  to a new, fixed, opaque server-side session (the same value in `id` and
+  `session`). `AgentCredential` has redacted `Debug` output.
+- `Cloud::agent_credential_status(id)` returns `AgentCredentialStatus { id,
+  profile, session, confirmed }`. `Cloud::agent_reply_received(id)` (alias
+  `agent_credential_confirmed(id)`) reports the per-grant test confirmation:
+  true only after that grant retrieves a real Dot `Final` reply through
+  `message_dot` or its own `bridge_receipt`, never after connection or
+  discovery. `Cloud::agent_credentials()` lists active grants.
+- `Cloud::revoke_agent_credential(id)` revokes one grant;
+  `revoke_all_agent_credentials()` (alias `revoke_agent_credentials()`) revokes
+  all. `Cloud::disconnect()` disables and clears remote access. Dropping the
+  `Host` clears its remote grants. Credentials exist only in process memory and
+  are lost on restart.
+- The remote MCP surface is limited to `message_dot`, `bridge_receipt`,
+  `bridge_history` and `bridge_search` (subject to `dot.send` / `dot.history`),
+  over the same ledger, claims and dispatch as local MCP. Each grant can only
+  read its own session. Files are not advertised or accepted; ACP, task and
+  admin tools are unavailable. Limiting constants are
+  `AGENT_MCP_RATE_LIMIT` (60 requests), `AGENT_MCP_RATE_WINDOW_MS` (60,000 ms)
+  and `AGENT_MCP_MAX_BODY` (131,072 bytes).
+
 ## Desktop routing (opt in)
 
 The plugin's authenticated HTTP `/mcp` handles events, `report_progress`,

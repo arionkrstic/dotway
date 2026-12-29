@@ -7,7 +7,7 @@ const root = 'https://dotway.arionkrstic.dev';
 const device = () => {
   const key = randomBytes(32).toString('base64url');
   const id = createHash('sha256').update(key).digest('hex');
-  return { key, id, token:randomBytes(32).toString('base64url'), path: `/d/${id}` };
+  return { key, id, token:randomBytes(32).toString('base64url'), agentSecret:randomBytes(32).toString('base64url'), path: `/d/${id}` };
 };
 const a = device(), b = device();
 const options = {
@@ -141,6 +141,18 @@ test('device attachment requires its own key, refuses duplicates and only expose
   ws.close();
 });
 
+function agentMcp(d, body='{"jsonrpc":"2.0","id":1,"method":"tools/list"}', secret=d.agentSecret, headers={}) {
+  return {
+    method:'POST',
+    headers: {
+      'content-type':'application/json',
+      authorization:`Bearer ${d.id}.${secret}`,
+      ...headers,
+    },
+    body,
+  };
+}
+
 test('two devices, concurrent requests, crossed and stale replies, disconnect with a pending request', {timeout:12000}, async t => {
   const { attach, send } = fixture(t);
   const x = await attach(a), y = await attach(b);
@@ -167,4 +179,350 @@ test('two devices, concurrent requests, crossed and stale replies, disconnect wi
   const pending = send('/mcp',mcp(a));
   assert.equal((await incoming).path,'/mcp');
   x.close(); assert.equal((await pending).status,503); y.close();
+});
+
+test('agent mcp strips device, forwards raw secret, preserves 200 and 202 notifications, and strips backend headers', {timeout:12000}, async t => {
+  const { attach, send } = fixture(t);
+  const x = await attach(a);
+  const payload = JSON.stringify({ jsonrpc:'2.0', id:7, method:'tools/list' });
+  const incoming = next(x);
+  const resPromise = send('/agent/mcp', agentMcp(a, payload, a.agentSecret, {
+    'content-type':'application/json; charset=UTF-8',
+    cookie:'ignore',
+    'x-forwarded-user':'ignore',
+  }));
+  const frame = await incoming;
+  assert.equal(frame.device, a.id);
+  assert.equal(frame.path, '/agent/mcp');
+  assert.equal(frame.method, 'POST');
+  assert.deepEqual(frame.headers, {
+    'content-type':'application/json; charset=UTF-8',
+    authorization:`Bearer ${a.agentSecret}`,
+  });
+  assert.equal(frame.body, payload);
+  const replyBody = JSON.stringify({ jsonrpc:'2.0', id:7, result:{ tools:[] } });
+  reply(x, frame.id, replyBody, 200, {
+    'set-cookie':'bad=1',
+    'content-type':'text/html',
+    'www-authenticate':challenge,
+    'access-control-allow-origin':'*',
+  });
+  const res = await resPromise;
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), replyBody);
+  assert.equal(res.headers.get('content-type'), 'application/json');
+  assert.equal(res.headers.get('set-cookie'), null);
+  assert.equal(res.headers.get('www-authenticate'), null);
+  assert.equal(res.headers.get('access-control-allow-origin'), null);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+
+  // Quoted charset=utf-8 and empty 202 notification.
+  const notifyBody = JSON.stringify({ jsonrpc:'2.0', method:'notifications/initialized' });
+  const notifyIn = next(x);
+  const notifyResP = send('/agent/mcp', agentMcp(a, notifyBody, a.agentSecret, {
+    'content-type':'application/json; charset="utf-8"',
+  }));
+  const notifyFrame = await notifyIn;
+  assert.equal(notifyFrame.path, '/agent/mcp');
+  assert.equal(notifyFrame.body, notifyBody);
+  reply(x, notifyFrame.id, '', 202, { 'www-authenticate':challenge, 'set-cookie':'bad=1' });
+  const notifyRes = await notifyResP;
+  assert.equal(notifyRes.status, 202);
+  assert.equal(await notifyRes.text(), '');
+  assert.equal(notifyRes.headers.get('content-type'), null);
+  assert.equal(notifyRes.headers.get('www-authenticate'), null);
+  assert.equal(notifyRes.headers.get('set-cookie'), null);
+  assert.equal(notifyRes.headers.get('cache-control'), 'no-store');
+
+  // Non-empty 202 body is also preserved.
+  const notifyIn2 = next(x);
+  const notifyResP2 = send('/agent/mcp', agentMcp(a, notifyBody));
+  const notifyFrame2 = await notifyIn2;
+  reply(x, notifyFrame2.id, '{"ok":true}', 202);
+  const notifyRes2 = await notifyResP2;
+  assert.equal(notifyRes2.status, 202);
+  assert.equal(await notifyRes2.text(), '{"ok":true}');
+  assert.equal(notifyRes2.headers.get('content-type'), 'application/json');
+
+  // Backend 401 returns 401 with NO OAuth www-authenticate challenge.
+  const unauthIn = next(x);
+  const unauthResP = send('/agent/mcp', agentMcp(a, payload, a.token));
+  const unauthFrame = await unauthIn;
+  assert.equal(unauthFrame.headers.authorization, `Bearer ${a.token}`);
+  reply(x, unauthFrame.id, '', 401, { 'www-authenticate':challenge });
+  const unauthRes = await unauthResP;
+  assert.equal(unauthRes.status, 401);
+  assert.equal(unauthRes.headers.get('www-authenticate'), null);
+  assert.equal(await unauthRes.text(), '');
+
+  // Disallowed backend statuses (303 redirect, 204, 201) fail closed with 502.
+  for (const [status, headers] of [[303, { location:'https://example.org/' }], [204, {}], [201, {}]]) {
+    const badIn = next(x);
+    const badP = send('/agent/mcp', agentMcp(a, payload));
+    reply(x, (await badIn).id, '', status, headers);
+    const badRes = await badP;
+    assert.equal(badRes.status, 502);
+    assert.equal(badRes.headers.get('location'), null);
+  }
+  x.close();
+});
+
+test('agent mcp returns 405 on GET, rejects non-POST methods, and has no OAuth crossover or subpaths', async t => {
+  const { send } = fixture(t, { bindings:{} });
+  for (const headers of [{}, { authorization:`Bearer ${a.id}.${a.agentSecret}` }, { origin:'https://evil.example' }]) {
+    const r = await send('/agent/mcp', { method:'GET', headers });
+    assert.equal(r.status, 405);
+    assert.equal(r.headers.get('allow'), 'POST');
+    assert.equal(r.headers.get('www-authenticate'), null);
+    assert.equal(r.headers.get('cache-control'), 'no-store');
+    assert.equal(await r.text(), '');
+  }
+  assert.equal((await send('/agent/mcp', { method:'GET', headers:{ upgrade:'websocket' } })).status, 400);
+  for (const method of ['PUT', 'DELETE', 'PATCH', 'OPTIONS', 'HEAD']) {
+    const r = await send('/agent/mcp', { method });
+    assert.equal(r.status, 404);
+    assert.equal(r.headers.get('access-control-allow-origin'), null);
+  }
+  for (const url of [
+    '/agent/mcp?x=1',
+    '/agent/mcp/',
+    '/agent/mcp/extra',
+    '/AGENT/MCP',
+    '/agent/%6dcp',
+    a.path + '/agent/mcp',
+    '/.well-known/oauth-protected-resource/agent/mcp',
+    '/.well-known/oauth-authorization-server/agent/mcp',
+    '/agent/mcp/.well-known/oauth-protected-resource',
+  ]) {
+    assert.equal((await send(url)).status, 404);
+    assert.equal((await send(url, agentMcp(a))).status, 404);
+  }
+  const asMeta = await (await send('/.well-known/oauth-authorization-server')).text();
+  assert.equal(asMeta.includes('/agent/mcp'), false);
+  const prMeta = await (await send('/.well-known/oauth-protected-resource')).text();
+  assert.equal(prMeta.includes('/agent/mcp'), false);
+  // Enrollment closed still returns 403 without www-authenticate.
+  const closed = await send('/agent/mcp', agentMcp(a));
+  assert.equal(closed.status, 403);
+  assert.equal(closed.headers.get('www-authenticate'), null);
+});
+
+test('agent mcp rejects bad bearer formats, relay device key, origin, malformed requests, and keeps secrets out of responses', {timeout:12000}, async t => {
+  const { send, attach } = fixture(t);
+  const x = await attach(a);
+
+  // Missing or malformed bearer tokens return 401 with no www-authenticate.
+  const badAuths = [
+    undefined,
+    '',
+    `Bearer ${a.agentSecret}`,
+    `Bearer ${a.id}.bad`,
+    `Bearer ${a.id}.${a.agentSecret.slice(0, 42)}`,
+    `Bearer ${a.id}.${a.agentSecret}x`,
+    `Bearer ${a.id.toUpperCase()}.${a.agentSecret}`,
+    `Bearer ${a.id}.${'A'.repeat(42)}=`,
+    `Bearer ${a.id}.${'A'.repeat(42)}+`,
+    `Bearer ${a.id}.${'A'.repeat(42)}/`,
+    `Bearer ${a.id}.${'A'.repeat(42)}.`,
+    `Bearer ${a.id}.${'A'.repeat(20)} ${'A'.repeat(22)}`,
+    `bearer ${a.id}.${a.agentSecret}`,
+    `Bearer  ${a.id}.${a.agentSecret}`,
+    `Basic ${Buffer.from(a.id + ':' + a.agentSecret).toString('base64')}`,
+    `Device ${a.key}`,
+    `Bearer ${a.id}.${a.key}`,
+  ];
+  for (const auth of badAuths) {
+    const headers = { 'content-type':'application/json' };
+    if (auth !== undefined) headers.authorization = auth;
+    const r = await send('/agent/mcp', { method:'POST', headers, body:'{}' });
+    assert.equal(r.status, 401, `expected 401 for auth=${String(auth)}`);
+    assert.equal(r.headers.get('www-authenticate'), null);
+    const text = await r.text();
+    assert.equal(text, '');
+    assert.equal(text.includes(a.agentSecret), false);
+    assert.equal(text.includes(a.key), false);
+  }
+  // Duplicate/oversized Authorization returns 400 with no www-authenticate.
+  const dup = await send('/agent/mcp', agentMcp(a, '{}', a.agentSecret, {
+    authorization:`Bearer ${a.id}.${a.agentSecret}, Bearer ${b.id}.${b.agentSecret}`,
+  }));
+  assert.equal(dup.status, 400);
+  assert.equal(dup.headers.get('www-authenticate'), null);
+  assert.equal((await send('/agent/mcp', agentMcp(a, '{}', a.agentSecret, {
+    authorization:`Bearer ${a.id}.${a.agentSecret}${'x'.repeat(4096)}`,
+  }))).status, 400);
+
+  // Any Origin header is rejected with 403 and no www-authenticate.
+  // (Empty Origin headers are dropped by workerd before fetch; covered directly below.)
+  for (const originHeader of [
+    'https://evil.example',
+    'https://chatgpt.com',
+    root,
+    'null',
+  ]) {
+    const r = await send('/agent/mcp', agentMcp(a, '{}', a.agentSecret, { origin:originHeader }));
+    assert.equal(r.status, 403, `expected 403 for origin=${JSON.stringify(originHeader)}`);
+    assert.equal(r.headers.get('www-authenticate'), null);
+    assert.equal(r.headers.get('access-control-allow-origin'), null);
+    assert.equal(await r.text(), '');
+  }
+
+  // Upgrade header on POST /agent/mcp is tested directly below (undici forbids Upgrade on POST).
+
+  // Missing or non-JSON content-type is rejected with 415.
+  for (const ct of [
+    undefined,
+    '',
+    'text/plain',
+    'application/x-www-form-urlencoded',
+    'application/json-patch+json',
+    'application/json; charset=latin1',
+    'application/json; charset=utf-16',
+    'application/json; charset=utf-8; extra=1',
+    'application/json;',
+    'application/json; charset="utf-8',
+  ]) {
+    const init = agentMcp(a, '{}');
+    if (ct === undefined) delete init.headers['content-type'];
+    else init.headers['content-type'] = ct;
+    const r = await send('/agent/mcp', init);
+    assert.equal(r.status, 415, `expected 415 for content-type=${String(ct)}`);
+    assert.equal(r.headers.get('www-authenticate'), null);
+    assert.equal(await r.text(), '');
+  }
+
+  // Malformed JSON / non-object JSON / invalid UTF-8 rejected with 400.
+  for (const badBody of ['', '{bad', 'null', '[]', '123', '"str"', 'true', '{"a":'.repeat(4000) + '1' + '}'.repeat(4000)]) {
+    const r = await send('/agent/mcp', agentMcp(a, badBody));
+    assert.equal(r.status, 400, `expected 400 for body=${badBody.slice(0, 24)}`);
+    assert.equal(r.headers.get('www-authenticate'), null);
+    assert.equal(await r.text(), '');
+  }
+  const invalidUtf8 = new Uint8Array([0x7b, 0x22, 0xff, 0x22, 0x3a, 0x31, 0x7d]);
+  assert.equal((await send('/agent/mcp', agentMcp(a, invalidUtf8))).status, 400);
+
+  // Exact 131072-byte body passes; 131073 ASCII, 131073 multibyte UTF-8, and streaming overflow return 413.
+  const exactPrefix = '{"pad":"';
+  const exactSuffix = '"}';
+  const exactBody = exactPrefix + 'a'.repeat(131072 - exactPrefix.length - exactSuffix.length) + exactSuffix;
+  assert.equal(Buffer.byteLength(exactBody, 'utf8'), 131072);
+  const exactIn = next(x);
+  const exactResP = send('/agent/mcp', agentMcp(a, exactBody));
+  const exactFrame = await exactIn;
+  assert.equal(exactFrame.body, exactBody);
+  reply(x, exactFrame.id, '{"ok":true}');
+  assert.equal((await exactResP).status, 200);
+
+  const overBody = exactPrefix + 'a'.repeat(131073 - exactPrefix.length - exactSuffix.length) + exactSuffix;
+  assert.equal((await send('/agent/mcp', agentMcp(a, overBody))).status, 413);
+
+  // 2-byte UTF-8 char 'é': 65532 chars * 2 + 10 overhead = 131074 bytes (< 131072 JS string length).
+  const multiBody = exactPrefix + 'é'.repeat(65532) + exactSuffix;
+  assert.ok(multiBody.length < 131072 && Buffer.byteLength(multiBody, 'utf8') > 131072);
+  assert.equal((await send('/agent/mcp', agentMcp(a, multiBody))).status, 413);
+
+  const enc = new TextEncoder();
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(enc.encode(exactPrefix));
+      controller.enqueue(enc.encode('a'.repeat(70000)));
+      controller.enqueue(enc.encode('a'.repeat(70000)));
+      controller.enqueue(enc.encode(exactSuffix));
+      controller.close();
+    },
+  });
+  const streamRes = await send('/agent/mcp', { ...agentMcp(a, stream), duplex:'half' });
+  assert.equal(streamRes.status, 413);
+
+  // Make sure none of the rejected requests reached the WebSocket.
+  const sentinelIn = next(x);
+  const sentinelP = send('/agent/mcp', agentMcp(a, '{"sentinel":true}'));
+  const sentinelFrame = await sentinelIn;
+  assert.equal(sentinelFrame.body, '{"sentinel":true}');
+  reply(x, sentinelFrame.id, '{"ok":true}');
+  assert.equal((await sentinelP).status, 200);
+  x.close();
+});
+
+test('agent mcp isolates devices, separates /mcp and /agent/mcp, handles offline and disconnect', {timeout:12000}, async t => {
+  const { attach, send } = fixture(t);
+  assert.equal((await send('/agent/mcp', agentMcp(a))).status, 503);
+  const x = await attach(a), y = await attach(b);
+  const mx = next(x), my = next(y);
+  const one = send('/agent/mcp', agentMcp(a, '{"agent":1}'));
+  const two = send('/mcp', mcp(b, '{"dot":2}'));
+  const [p, q] = await Promise.all([mx, my]);
+  assert.equal(p.path, '/agent/mcp'); assert.equal(p.device, a.id);
+  assert.equal(p.headers.authorization, `Bearer ${a.agentSecret}`);
+  assert.equal(q.path, '/mcp'); assert.equal(q.device, b.id);
+  assert.equal(q.headers.authorization, `Bearer ${b.token}`);
+  // Crossed replies are ignored.
+  reply(y, p.id, 'crossed'); reply(x, q.id, 'crossed');
+  reply(x, p.id, '{"from":"a"}'); reply(y, q.id, '', 401);
+  assert.equal(await (await one).text(), '{"from":"a"}');
+  const twoRes = await two;
+  assert.equal(twoRes.status, 401);
+  assert.equal(twoRes.headers.get('www-authenticate'), challenge);
+
+  // Disconnect while pending returns 503 without www-authenticate.
+  const incoming = next(x);
+  const pending = send('/agent/mcp', agentMcp(a));
+  assert.equal((await incoming).path, '/agent/mcp');
+  x.close();
+  const dropped = await pending;
+  assert.equal(dropped.status, 503);
+  assert.equal(dropped.headers.get('www-authenticate'), null);
+  y.close();
+});
+
+test('agent mcp rejects empty Origin header directly and never logs sensitive data', async t => {
+  const { default: worker } = await import('./worker.mjs');
+  const logs = [];
+  const orig = {};
+  for (const method of ['log', 'info', 'warn', 'error', 'debug']) {
+    orig[method] = console[method];
+    console[method] = (...args) => logs.push([method, ...args]);
+  }
+  t.after(() => {
+    for (const [method, fn] of Object.entries(orig)) console[method] = fn;
+  });
+  const env = {
+    ENROLLMENT: 'open',
+    LIMIT: { limit: async () => ({ success: true }) },
+    DEVICES: { idFromName: () => { throw new Error('must not route'); } },
+  };
+  const makeReq = headers => {
+    const map = new Map(Object.entries(headers));
+    return {
+      url: root + '/agent/mcp',
+      method: 'POST',
+      headers: { get: k => (map.has(k) ? map.get(k) : null), has: k => map.has(k) },
+      body: null,
+    };
+  };
+  const emptyOrigin = await worker.fetch(makeReq({
+    'content-type': 'application/json',
+    authorization: `Bearer ${a.id}.${a.agentSecret}`,
+    origin: '',
+  }), env);
+  assert.equal(emptyOrigin.status, 403);
+  assert.equal(emptyOrigin.headers.get('www-authenticate'), null);
+
+  const badAuth = await worker.fetch(makeReq({
+    'content-type': 'application/json',
+    authorization: `Bearer ${a.id}.${a.key}`,
+  }), env);
+  assert.equal(badAuth.status, 401);
+  assert.equal(badAuth.headers.get('www-authenticate'), null);
+  const badUpgrade = await worker.fetch(makeReq({
+    'content-type': 'application/json',
+    authorization: `Bearer ${a.id}.${a.agentSecret}`,
+    upgrade: 'websocket',
+  }), env);
+  assert.equal(badUpgrade.status, 400);
+  assert.equal(badUpgrade.headers.get('www-authenticate'), null);
+
+  assert.deepEqual(logs, []);
 });

@@ -12,9 +12,14 @@ use std::{
 };
 mod ipc;
 mod native;
+mod remote;
 mod search;
 mod semantic;
 pub use ipc::{Ipc, Protocol, stdio, wait_reply};
+pub use remote::{
+    AGENT_MCP_MAX_BODY, AGENT_MCP_RATE_LIMIT, AGENT_MCP_RATE_WINDOW_MS, AgentCredential,
+    AgentCredentialStatus,
+};
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct State {
@@ -191,6 +196,7 @@ impl Drop for Host {
         for p in self.routes.profiles.values() {
             p.stop()
         }
+        let _ = self.cloud.revoke_all_agent_credentials();
     }
 }
 impl Cloud {

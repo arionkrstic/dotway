@@ -51,6 +51,31 @@ struct Frame {
     headers: BTreeMap<String, String>,
     body: String,
 }
+fn is_token_43(p: &str) -> bool {
+    p.len() == 43
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+fn is_json_content_type(value: &str) -> bool {
+    let mut parts = value.split(';');
+    let Some(media) = parts.next() else {
+        return false;
+    };
+    if !media.trim().eq_ignore_ascii_case("application/json") {
+        return false;
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => true,
+        (Some(param), None) => param.split_once('=').is_some_and(|(k, v)| {
+            let v = v.trim();
+            k.trim().eq_ignore_ascii_case("charset")
+                && (v.eq_ignore_ascii_case("utf-8") || v.eq_ignore_ascii_case("\"utf-8\""))
+        }),
+        _ => false,
+    }
+}
+
 impl Frame {
     fn valid(&self, device: &str) -> bool {
         if self.device != device
@@ -67,15 +92,23 @@ impl Frame {
         }
         match (self.method.as_str(), self.path.as_str()) {
             ("POST", "/mcp" | "/token") => true,
+            ("POST", "/agent/mcp") => {
+                !self.body.is_empty()
+                    && !self.headers.contains_key("origin")
+                    && self
+                        .headers
+                        .get("authorization")
+                        .is_some_and(|v| v.strip_prefix("Bearer ").is_some_and(is_token_43))
+                    && self
+                        .headers
+                        .get("content-type")
+                        .is_some_and(|v| is_json_content_type(v))
+            }
             ("GET", path) if self.body.is_empty() => {
                 path.starts_with("/authorize?")
                     || path
                         .strip_prefix("/.well-known/dotbridge-")
-                        .is_some_and(|p| {
-                            p.len() == 43
-                                && p.bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                        })
+                        .is_some_and(is_token_43)
             }
             _ => false,
         }
@@ -85,6 +118,13 @@ impl Frame {
             .method(self.method.as_str())
             .uri(self.path);
         for (k, v) in self.headers {
+            if k == "authorization" {
+                if let Ok(mut value) = axum::http::HeaderValue::from_str(&v) {
+                    value.set_sensitive(true);
+                    req = req.header(k, value);
+                    continue;
+                }
+            }
             req = req.header(k, v);
         }
         let res = match req.body(Body::from(self.body)) {
@@ -223,6 +263,200 @@ fn frame_requires_matching_device() {
     assert!(!frame.valid(&"b".repeat(64)));
     value.as_object_mut().unwrap().remove("device");
     assert!(serde_json::from_value::<Frame>(value).is_err());
+}
+
+#[test]
+fn agent_mcp_frame_validates_method_headers_and_body() {
+    let device = "a".repeat(64);
+    let secret = "B".repeat(43);
+    let make = |method: &str, path: &str, headers: serde_json::Value, body: &str| {
+        serde_json::from_value::<Frame>(serde_json::json!({
+            "id":"00000000-0000-0000-0000-000000000001",
+            "device":device,
+            "method":method,
+            "path":path,
+            "headers":headers,
+            "body":body,
+        }))
+        .unwrap()
+    };
+    assert!(
+        make(
+            "POST",
+            "/agent/mcp",
+            serde_json::json!({
+                "authorization": format!("Bearer {secret}"),
+                "content-type": "application/json",
+            }),
+            "{}",
+        )
+        .valid(&device)
+    );
+    assert!(
+        make(
+            "POST",
+            "/agent/mcp",
+            serde_json::json!({
+                "authorization": format!("Bearer {secret}"),
+                "content-type": "application/json; charset=UTF-8",
+            }),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        )
+        .valid(&device)
+    );
+    assert!(
+        make(
+            "POST",
+            "/agent/mcp",
+            serde_json::json!({
+                "authorization": format!("Bearer {secret}"),
+                "content-type": "application/json; charset=\"utf-8\"",
+            }),
+            "{}",
+        )
+        .valid(&device)
+    );
+    // Wrong device, GET method, query string, empty body, Origin, bad auth, bad content-type.
+    assert!(
+        !make(
+            "POST",
+            "/agent/mcp",
+            serde_json::json!({
+                "authorization": format!("Bearer {secret}"),
+                "content-type": "application/json",
+            }),
+            "{}",
+        )
+        .valid(&"b".repeat(64))
+    );
+    for (method, path, headers, body) in [
+        (
+            "GET",
+            "/agent/mcp",
+            serde_json::json!({
+                "authorization": format!("Bearer {secret}"),
+                "content-type": "application/json",
+            }),
+            "",
+        ),
+        (
+            "POST",
+            "/agent/mcp?x=1",
+            serde_json::json!({
+                "authorization": format!("Bearer {secret}"),
+                "content-type": "application/json",
+            }),
+            "{}",
+        ),
+        (
+            "POST",
+            "/agent/mcp",
+            serde_json::json!({
+                "authorization": format!("Bearer {secret}"),
+                "content-type": "application/json",
+                "origin": "https://chatgpt.com",
+            }),
+            "{}",
+        ),
+        (
+            "POST",
+            "/agent/mcp",
+            serde_json::json!({
+                "authorization": format!("Bearer {device}.{secret}"),
+                "content-type": "application/json",
+            }),
+            "{}",
+        ),
+        (
+            "POST",
+            "/agent/mcp",
+            serde_json::json!({
+                "content-type": "application/json",
+            }),
+            "{}",
+        ),
+        (
+            "POST",
+            "/agent/mcp",
+            serde_json::json!({
+                "authorization": format!("Bearer {}", "B".repeat(42)),
+                "content-type": "application/json",
+            }),
+            "{}",
+        ),
+        (
+            "POST",
+            "/agent/mcp",
+            serde_json::json!({
+                "authorization": format!("Bearer {secret}"),
+                "content-type": "text/plain",
+            }),
+            "{}",
+        ),
+        (
+            "POST",
+            "/agent/mcp",
+            serde_json::json!({
+                "authorization": format!("Bearer {secret}"),
+                "content-type": "application/json; charset=latin1",
+            }),
+            "{}",
+        ),
+        (
+            "POST",
+            "/agent/mcp",
+            serde_json::json!({
+                "authorization": format!("Bearer {secret}"),
+                "content-type": "application/json",
+            }),
+            "",
+        ),
+    ] {
+        assert!(!make(method, path, headers, body).valid(&device));
+    }
+}
+
+#[test]
+fn agent_mcp_dispatch_preserves_202_and_marks_authorization_sensitive() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let device = "a".repeat(64);
+            let secret = "B".repeat(43);
+            let expected = format!("Bearer {secret}");
+            let app = Router::new().fallback(move |req: Request| {
+                let expected = expected.clone();
+                async move {
+                    assert_eq!(req.method(), "POST");
+                    assert_eq!(req.uri().path(), "/agent/mcp");
+                    let auth = req.headers().get("authorization").unwrap();
+                    assert!(auth.is_sensitive());
+                    assert_eq!(auth.to_str().unwrap(), expected);
+                    assert!(req.headers().get("origin").is_none());
+                    StatusCode::ACCEPTED
+                }
+            });
+            let frame: Frame = serde_json::from_value(serde_json::json!({
+                "id":"00000000-0000-0000-0000-000000000001",
+                "device":device,
+                "method":"POST",
+                "path":"/agent/mcp",
+                "headers":{
+                    "authorization": format!("Bearer {secret}"),
+                    "content-type": "application/json",
+                },
+                "body": r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            }))
+            .unwrap();
+            assert!(frame.valid(&device));
+            let msg = frame.dispatch(app).await;
+            let reply: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            assert_eq!(reply["id"], "00000000-0000-0000-0000-000000000001");
+            assert_eq!(reply["status"], 202);
+            assert_eq!(reply["body"], "");
+        });
 }
 
 // One owner for the socket. Keep the router, grants and ledger alive across reconnects.
