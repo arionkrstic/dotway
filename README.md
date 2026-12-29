@@ -42,6 +42,12 @@ When you see **Dot is ready!**, choose **Connect an agent → Copy setup prompt*
 
 To add another agent, open **Settings → Connect another agent**.
 
+### Remote agents (preview)
+
+The development build and matching relay support clients that accept a remote MCP server over Streamable HTTP with bearer authentication. Choose **Settings → Connect another agent → Remote agent**. Copy the server URL into the client’s MCP settings, then save the access token in its secure bearer-token field. Never paste the token into chat. Copy the test prompt into the agent’s chat and choose **Finish** once Dot Way confirms the reply.
+
+Each remote agent can message Dot and read its own bridge history. Revoke access individually, or disconnect or quit Dot Way to expire all remote tokens.
+
 ## Try both directions
 
 **Ask your local agent:**
