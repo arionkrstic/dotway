@@ -671,6 +671,24 @@ fn relay_roundtrip(http: &str) {
 #[cfg(feature = "relay")]
 #[tokio::test]
 async fn live_remote_grants_require_relay_local_profile_and_confirm_per_grant() {
+    remote_fixture(None).await;
+}
+
+#[cfg(feature = "relay")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "run via node relay/loopback.cjs only"]
+async fn local_workerd_remote_agents() {
+    let port = std::env::var("DOTWAY_TEST_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(25), remote_fixture(Some(port)))
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "relay")]
+async fn remote_fixture(port: Option<u16>) {
     use std::collections::HashMap;
     struct SubEcho(Arc<Mutex<Vec<dotway_cloud::Webhook>>>);
     impl Transport for SubEcho {
@@ -833,8 +851,14 @@ async fn live_remote_grants_require_relay_local_profile_and_confirm_per_grant() 
     let (id2, bearer2) = live.issue_remote_grant().unwrap();
     assert_ne!(id1, id2);
     assert!(!bearer1.starts_with("Bearer "));
-    let raw1 = bearer1.strip_prefix(&format!("{device_id}.")).unwrap().to_owned();
-    let raw2 = bearer2.strip_prefix(&format!("{device_id}.")).unwrap().to_owned();
+    let raw1 = bearer1
+        .strip_prefix(&format!("{device_id}."))
+        .unwrap()
+        .to_owned();
+    let raw2 = bearer2
+        .strip_prefix(&format!("{device_id}."))
+        .unwrap()
+        .to_owned();
     assert_eq!(raw1.len(), 43);
     assert_eq!(raw2.len(), 43);
     assert_eq!(live.remote_grants().unwrap().len(), 2);
@@ -845,6 +869,189 @@ async fn live_remote_grants_require_relay_local_profile_and_confirm_per_grant() 
             .all(|g| g.profile == "local" && !g.confirmed)
     );
 
+    if let Some(port) = port {
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let key = live
+            .store
+            .as_ref()
+            .unwrap()
+            .identity
+            .relay_key
+            .as_deref()
+            .unwrap();
+        let socket = relay::connect(&format!("ws://127.0.0.1:{port}/d/{device_id}/connect"), key)
+            .await
+            .unwrap();
+        live.front.lock().unwrap().router = Some(router.clone());
+        let app = gateway(live.front.clone(), Arc::default(), Arc::default());
+        let task = tokio::spawn(relay::serve(socket, device_id.clone(), app));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let rpc = |path: &str, token: &str, body: Value, expected: u16, error: Option<i64>| {
+            let req = client
+                .post(format!("{endpoint}{path}"))
+                .bearer_auth(token)
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body(body.to_string());
+            async move {
+                let res = req.send().await.unwrap();
+                assert_eq!(res.status(), expected);
+                let bytes = res.bytes().await.unwrap();
+                if expected == 202 {
+                    assert!(bytes.is_empty());
+                }
+                if expected != 200 {
+                    return Value::Null;
+                }
+                let result: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(result["jsonrpc"], "2.0");
+                assert_eq!(result["id"], body["id"]);
+                if let Some(code) = error {
+                    assert_eq!(result["error"]["code"], code);
+                    return result["error"].clone();
+                }
+                assert!(
+                    result.get("error").is_none(),
+                    "{} {} {}",
+                    body["id"],
+                    body["params"]["name"],
+                    result["error"]["code"]
+                );
+                assert_ne!(result["result"]["isError"], true);
+                result["result"].clone()
+            }
+        };
+        let post = |path: &str, token: &str, body, status| rpc(path, token, body, status, None);
+        let agent = "/agent/mcp";
+        let dot = format!("{device_id}.{oauth}");
+        let list = json!({"id":2,"jsonrpc":"2.0","method":"tools/list","params":{}});
+        for token in [&*bearer1, &*bearer2] {
+            let init = post(agent, token, json!({"id":1,"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test-peer","version":"1"}}}),200).await;
+            assert_eq!(init["protocolVersion"], "2025-06-18");
+            post(
+                agent,
+                token,
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                202,
+            )
+            .await;
+            let catalog = post(agent, token, list.clone(), 200).await;
+            let mut tools: Vec<_> = catalog["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect();
+            tools.sort();
+            assert_eq!(
+                tools,
+                [
+                    "bridge_history",
+                    "bridge_receipt",
+                    "bridge_search",
+                    "message_dot"
+                ]
+            );
+        }
+        assert!(live.remote_grants().unwrap().iter().all(|g| !g.confirmed));
+        let call = |id: u64, name: &str, args: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
+        // The clients deliberately choose the same request key. Reply in reverse order.
+        let send = |text: &str| {
+            call(
+                3,
+                "message_dot",
+                json!({"text":text,"requestId":"same-key"}),
+            )
+        };
+        let peer = async {
+            while events.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let incoming: Vec<Value> = events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|w| serde_json::from_slice(&w.body).unwrap())
+                .collect();
+            assert_eq!(incoming.len(), 2);
+            assert_ne!(
+                incoming[0]["data"]["request_id"],
+                incoming[1]["data"]["request_id"]
+            );
+            post("/mcp",&dot,call(10,"report_progress",json!({"request_id":incoming[0]["data"]["request_id"],"text":"working","idempotency_key":"progress-one"})),200).await;
+            assert!(live.remote_grants().unwrap().iter().all(|g| !g.confirmed));
+            for event in incoming.iter().rev() {
+                let data = &event["data"];
+                let text = format!("ack {}", data["text"].as_str().unwrap());
+                post(
+                    "/mcp",
+                    &dot,
+                    call(
+                        4,
+                        "reply_to_app",
+                        json!({"request_id":data["request_id"],"text":text}),
+                    ),
+                    200,
+                )
+                .await;
+            }
+        };
+        let (a, b, ()) = tokio::join!(
+            post(agent, &bearer1, send("orchid"), 200),
+            post(agent, &bearer2, send("maple"), 200),
+            peer
+        );
+        assert_eq!(a["content"][0]["text"], "ack orchid");
+        assert_eq!(b["content"][0]["text"], "ack maple");
+        assert!(live.remote_grants().unwrap().iter().all(|g| g.confirmed));
+        for (token, own, other) in [(&bearer1, "orchid", "maple"), (&bearer2, "maple", "orchid")] {
+            for request in [
+                call(5, "bridge_receipt", json!({"requestId":"same-key"})),
+                call(6, "bridge_history", json!({"limit":10})),
+                call(7, "bridge_search", json!({"query":own})),
+            ] {
+                let result = post(agent, token, request, 200).await;
+                let records = result["structuredContent"].to_string();
+                assert!(records.contains(&format!("ack {own}")));
+                assert!(!records.contains(other));
+            }
+        }
+        let mut retry = send("orchid");
+        retry["id"] = json!(8);
+        let duplicate = rpc(agent, &bearer1, retry, 200, Some(-32001)).await;
+        assert!(
+            duplicate["message"]
+                .as_str()
+                .unwrap()
+                .contains("bridge_receipt")
+        );
+        let recovered = post(
+            agent,
+            &bearer1,
+            call(9, "bridge_receipt", json!({"requestId":"same-key"})),
+            200,
+        )
+        .await;
+        assert!(
+            recovered["structuredContent"]
+                .to_string()
+                .contains("ack orchid")
+        );
+        live.revoke_remote_grant(&id1).unwrap();
+        post(agent, &bearer1, list.clone(), 401).await;
+        post(agent, &bearer2, list.clone(), 200).await;
+        live.revoke_remote_grant(&id2).unwrap();
+        post(agent, &bearer2, list, 401).await;
+        assert_eq!(events.lock().unwrap().len(), 2);
+        task.abort();
+        return;
+    }
+
     // Ping/discovery does NOT confirm either grant.
     let ping_res = router
         .clone()
@@ -852,7 +1059,9 @@ async fn live_remote_grants_require_relay_local_profile_and_confirm_per_grant() 
             Request::post("/agent/mcp")
                 .header("authorization", format!("Bearer {raw2}"))
                 .header("content-type", "application/json")
-                .body(Body::from(json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string()))
+                .body(Body::from(
+                    json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
+                ))
                 .unwrap(),
         )
         .await

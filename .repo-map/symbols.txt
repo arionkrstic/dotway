@@ -832,8 +832,10 @@ crates/desktop/src/host/live/tests.rs:516 function local_workerd
 crates/desktop/src/host/live/tests.rs:527 function deployed_relay
 crates/desktop/src/host/live/tests.rs:535 function relay_roundtrip
 crates/desktop/src/host/live/tests.rs:673 function live_remote_grants_require_relay_local_profile_and_confirm_per_grant
-crates/desktop/src/host/live/tests.rs:675 struct SubEcho
-crates/desktop/src/host/live/tests.rs:677 method post
+crates/desktop/src/host/live/tests.rs:680 function local_workerd_remote_agents
+crates/desktop/src/host/live/tests.rs:691 function remote_fixture
+crates/desktop/src/host/live/tests.rs:693 struct SubEcho
+crates/desktop/src/host/live/tests.rs:695 method post
 crates/desktop/src/host/local.rs:7 struct Ticket
 crates/desktop/src/host/local.rs:12 method drop
 crates/desktop/src/host/local.rs:16 type_alias Vault
