@@ -291,12 +291,24 @@ fn render_onboarding() {
                 fs::write(&steps, script).unwrap();
                 cmd.arg("--script").arg(steps);
             }
-            for file in [&png, &tree] {
-                if file.exists() {
-                    fs::remove_file(file).unwrap();
+            // The Windows hosted renderer can exit between frames. Retry only the
+            // isolated process, never a snapshot, layout or interaction assertion.
+            let hosted_windows = cfg!(windows) && std::env::var_os("GITHUB_ACTIONS").is_some();
+            let attempts = if hosted_windows { 2 } else { 1 };
+            for attempt in 1..=attempts {
+                for file in [&png, &tree] {
+                    if file.exists() {
+                        fs::remove_file(file).unwrap();
+                    }
                 }
+                let status = cmd.status().unwrap();
+                if status.success() {
+                    break;
+                }
+                assert!(attempt < attempts, "{stem:?}: renderer {status}");
+                eprintln!("{stem:?}: renderer {status}, retrying once");
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
-            assert!(cmd.status().unwrap().success(), "{stem:?}");
             assert!(fs::metadata(&png).unwrap().len() > 1000);
             let json = fs::read_to_string(tree).unwrap();
             assert!(json.contains("dot-way-wordmark"));
