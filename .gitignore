@@ -3,5 +3,11 @@ target/
 node_modules/
 .wrangler/
 .dev.vars*
+.env
+.env.*
+!.env.example
 __pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
 /crates/*/Cargo.lock

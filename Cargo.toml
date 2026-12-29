@@ -1,8 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/agents", "crates/cloud", "crates/desktop"]
+members = [
+    "crates/agents",
+    "crates/cloud",
+    "crates/desktop",
+]
 
 [profile.dev]
+# Tests inherit this setting. Use CARGO_PROFILE_TEST_DEBUG=2 for full debug info.
 debug = 0
 
 [profile.release]
