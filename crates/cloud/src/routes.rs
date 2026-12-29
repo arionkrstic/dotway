@@ -200,6 +200,26 @@ impl Drop for Host {
     }
 }
 impl Cloud {
+    /// Preflight optional generated launchers without modifying any pin. Attachment
+    /// still validates the complete policy, including custom profiles and channels.
+    pub fn desktop_launcher_conflicts(&self, profiles: &[Value]) -> Result<BTreeSet<String>> {
+        self.read(|ledger| {
+            let mut conflicts = BTreeSet::new();
+            for value in profiles {
+                let p: Policy =
+                    serde_json::from_value(value.clone()).map_err(|_| Error::Invalid)?;
+                if p.agent.launch
+                    && let Some(pin) = ledger.routing.pins.get(&p.id)
+                {
+                    let digest = hash(&serde_json::to_string(&p).map_err(|_| Error::Invalid)?);
+                    if pin != &digest {
+                        conflicts.insert(p.id);
+                    }
+                }
+            }
+            Ok(conflicts)
+        })
+    }
     /// Validate custom profiles before merging so duplicate fields and unknown
     /// permissions cannot be lost in a conversion to generic JSON.
     pub fn desktop_configuration(bytes: &[u8], owner: &str) -> Result<(Value, bool)> {

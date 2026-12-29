@@ -313,6 +313,9 @@ impl<B: Backend> Host<B> {
 /// Parent integration. Start only pre-approved local bindings; stop must join and
 /// invalidate every session. Called serially on the host worker, never on Rune.
 pub trait Agents: Send + 'static {
+    fn reconcile(&mut self, _cloud: &Cloud) -> Result<(), Fault> {
+        Ok(())
+    }
     fn desktop_agents(&self) -> Option<u16> {
         None
     }

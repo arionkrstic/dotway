@@ -626,6 +626,9 @@ impl Backend for Live {
                 }
             });
         }));
+        if let Some(agents) = &mut self.agents {
+            agents.reconcile(&cloud)?;
+        }
         self.cloud = Some(cloud);
         Ok(())
     }
@@ -852,8 +855,13 @@ impl Backend for Live {
                 session: Arc::new(AtomicBool::new(true)),
                 cancel: self.cancel.clone(),
             };
-            self.lease = Some(lease.clone());
-            a.start(cloud.clone(), OWNER, lease)?;
+            if let Err(error) = a.start(cloud.clone(), OWNER, lease.clone()) {
+                lease.session.store(false, SeqCst);
+                cloud.set_local_access(false);
+                self.listening = false;
+                return Err(error);
+            }
+            self.lease = Some(lease);
         } else if on {
             return Err(STOPPED);
         }

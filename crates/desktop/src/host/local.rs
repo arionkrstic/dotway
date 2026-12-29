@@ -164,7 +164,7 @@ impl Local {
         }
         self
     }
-    fn detect(&mut self, home: &std::path::Path, data: &std::path::Path) {
+    pub(super) fn detect(&mut self, home: &std::path::Path, data: &std::path::Path) {
         self.hermes = hermes_program(home, data).map(|p| (p, home.into()));
         self.adapters = Agent::ALL
             .into_iter()
@@ -222,6 +222,68 @@ fn reader_python(program: &std::path::Path) -> Option<PathBuf> {
     (python.is_file() && bin.parent()?.join("pyvenv.cfg").is_file()).then_some(python)
 }
 impl Agents for Local {
+    fn reconcile(&mut self, cloud: &Cloud) -> Result<(), Fault> {
+        let Ok((policy, true)) = self.configuration(OWNER) else {
+            return Ok(());
+        };
+        let conflicts = |local: &Self| {
+            let mut merged = policy.clone();
+            local.merge(&mut merged, "subscription")?;
+            cloud
+                .desktop_launcher_conflicts(merged["profiles"].as_array().ok_or(POLICY)?)
+                .map_err(|_| STORAGE)
+        };
+        let changed = conflicts(self)?;
+        let hermes_changed = |ids: &std::collections::BTreeSet<String>| {
+            ["hermes", "hermes-desktop", "hermes-prompts"]
+                .iter()
+                .any(|id| ids.contains(*id))
+        };
+        // Never transfer grants to a relocated launcher. Keep unaffected messaging
+        // profiles available, and leave custom policies to strict attachment.
+        self.adapters.retain(|a| {
+            let id = a.agent.id();
+            !changed.contains(id) && !changed.contains(&format!("{id}-prompts"))
+        });
+        if hermes_changed(&changed) && !changed.contains("hermes") {
+            self.hermes = None;
+        }
+        if changed.contains("hermes")
+            && let Some((program, home)) = self.hermes.take()
+        {
+            // Managed updates retain sibling environments. Only restore one if
+            // its full generated policies still match the original pins.
+            if let Some(envs) = program
+                .ancestors()
+                .nth(4)
+                .filter(|p| p.ends_with("environments"))
+            {
+                for item in std::fs::read_dir(envs).into_iter().flatten().flatten() {
+                    if !item.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    let path = item
+                        .path()
+                        .join("venv")
+                        .join(if cfg!(windows) { "Scripts" } else { "bin" })
+                        .join(if cfg!(windows) {
+                            "hermes-acp.exe"
+                        } else {
+                            "hermes-acp"
+                        });
+                    if !path.is_file() {
+                        continue;
+                    }
+                    self.hermes = Some((path, home.clone()));
+                    if !hermes_changed(&conflicts(self)?) {
+                        break;
+                    }
+                    self.hermes = None;
+                }
+            }
+        }
+        Ok(())
+    }
     fn consent_key(&self) -> Option<String> {
         self.policy_key()
     }

@@ -354,6 +354,35 @@ async fn exercise(address: &str) {
         session: Arc::new(AtomicBool::new(true)),
         cancel: Arc::default(),
     };
+    // Managed updates move the launcher even when Dot Way itself did not change.
+    let home = dir.path();
+    let install = home.join(if cfg!(windows) {
+        "hermes/installs/test"
+    } else {
+        ".hermes/installs/test"
+    });
+    let switch = |version: &str| {
+        let env = install.join("environments").join(version).join("venv");
+        let bin = env.join(if cfg!(windows) { "Scripts" } else { "bin" });
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            bin.join(if cfg!(windows) {
+                "hermes-acp.exe"
+            } else {
+                "hermes-acp"
+            }),
+            [],
+        )
+        .unwrap();
+        std::fs::write(
+            install.join("facts.json"),
+            serde_json::json!({"packages":{"venv":{"environment":env}}}).to_string(),
+        )
+        .unwrap();
+    };
+    switch("old");
+    agents.detect(home, home);
+    let original = agents.consent_key();
     reopened.set_local_access(false);
     let inbound = Lease {
         session: Arc::new(AtomicBool::new(true)),
@@ -366,6 +395,11 @@ async fn exercise(address: &str) {
         "inbound-only access must not publish credentials"
     );
     agents.stop();
+    switch("new");
+    agents.detect(home, home);
+    assert_ne!(agents.consent_key(), original);
+    agents.reconcile(&reopened).unwrap();
+    assert_eq!(agents.consent_key(), original);
     reopened.set_local_access(true);
     agents
         .start(reopened.clone(), OWNER, lease.clone())
