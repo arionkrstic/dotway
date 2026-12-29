@@ -8,7 +8,7 @@ pub struct Server {
     policy: Permissions,
     initialized: bool,
     ready: bool,
-    advertise_files: bool,
+    local_mcp: bool,
 }
 // Buffer a complete replay before changing the active session or writing any frames.
 fn chunk(out: &mut Vec<u8>, session: &str, kind: &str, text: &str) -> Result<()> {
@@ -126,7 +126,7 @@ impl Server {
             policy,
             initialized: false,
             ready: false,
-            advertise_files: true,
+            local_mcp: true,
         }
     }
     /// Stateless MCP entry for one-request HTTP calls. The caller still binds a
@@ -141,7 +141,7 @@ impl Server {
             },
             initialized: false,
             ready: true,
-            advertise_files: false,
+            local_mcp: false,
         }
     }
     pub fn acp(binding: Binding, policy: Permissions) -> Self {
@@ -150,7 +150,7 @@ impl Server {
             policy,
             initialized: false,
             ready: false,
-            advertise_files: false,
+            local_mcp: false,
         }
     }
     pub fn stdio(self, dot: &dyn Dot, ledger: &dyn Ledger) -> Result<()> {
@@ -329,7 +329,8 @@ impl Server {
         }
         require(self.ready)?;
         let policy = self.policy;
-        let advertise_files = self.advertise_files;
+        let advertise_files = self.local_mcp;
+        let can_reopen = self.local_mcp && policy.send && policy.history;
         match &mut self.mode {
             Mode::Mcp(scope) => match m {
                 "ping" => Ok(json!({})),
@@ -360,6 +361,14 @@ impl Server {
                             "inputSchema": input_schema
                         }));
                     }
+                    if can_reopen {
+                        tools.push(json!({
+                            "name":"bridge_reopen",
+                            "description":"Mark an answered request open for further progress and answers. Use the original local requestId from bridge_history or bridge_search, not receipt.request_id. Does not resend, wake or run anything. Check bridge_receipt for updates.",
+                            "inputSchema":{"type":"object","properties":{"requestId":{"type":"string","minLength":1}},
+                                "required":["requestId"],"additionalProperties":false}
+                        }));
+                    }
                     if policy.history {
                         tools.push(json!({
                             "name": "bridge_receipt",
@@ -376,8 +385,7 @@ impl Server {
                             "description": "Read recent requests in this session's bridge ledger, not native Dot history. Later answers stay on the original request, even after Complete. Check messages[latestReplyIndex].text or re-read bridge_receipt with the original requestId. Large results flag omissions with omittedRecords, omittedMessages or requestTextOmitted.",
                             "inputSchema": {
                                 "type": "object",
-                                "properties": {"limit":{"type":"integer","minimum":1,"maximum":100}},
-                                "required": ["limit"],
+                                "properties": {"limit":{"type":"integer","minimum":1,"maximum":100,"default":20}},
                                 "additionalProperties": false
                             }
                         }));
@@ -398,7 +406,8 @@ impl Server {
                     Ok(json!({"tools":tools}))
                 }
                 "tools/call" => {
-                    let a = &p["arguments"];
+                    let empty = json!({});
+                    let a = p.get("arguments").unwrap_or(&empty);
                     let n = a.as_object().ok_or(Error::Invalid)?.len();
                     match field(p, "name")? {
                         "message_dot" => {
@@ -437,46 +446,42 @@ impl Server {
                             result["structuredContent"] = json!({"record":record});
                             Ok(result)
                         }
-                        "bridge_search" => {
+                        "bridge_reopen" => {
+                            require(can_reopen && n == 1)?;
+                            let data = dot.reopen(scope, field(a, "requestId")?)?;
+                            Ok(json!({
+                                "content":[{"type":"text","text":data.to_string()}],
+                                "structuredContent":data
+                            }))
+                        }
+                        "bridge_search" | "bridge_history" => {
                             require(policy.history)?;
-                            let query = field(a, "query")?.trim().to_lowercase();
+                            let search = p["name"] == "bridge_search";
+                            let query = if search {
+                                Some(field(a, "query")?.trim().to_lowercase())
+                            } else {
+                                None
+                            };
+                            if n != usize::from(search) + usize::from(a.get("limit").is_some()) {
+                                return Err(Error::Invalid);
+                            }
                             let limit = match a.get("limit") {
-                                None if n == 1 => 100,
-                                Some(v) if n == 2 => v
+                                None if search => 100,
+                                None => 20,
+                                Some(v) => v
                                     .as_u64()
                                     .filter(|x| (1..=100).contains(x))
                                     .ok_or(Error::Invalid)?
                                     as usize,
-                                _ => return Err(Error::Invalid),
                             };
-                            let entries = dot.history(scope, 100)?;
-                            if entries.len() > 100 {
+                            let fetch = if search { 100 } else { limit };
+                            let mut entries = dot.history(scope, fetch)?;
+                            if entries.len() > fetch {
                                 return Err(Error::Remote);
                             }
-                            let records: Vec<_> = entries
-                                .into_iter()
-                                .filter(|entry| entry.to_lowercase().contains(&query))
-                                .take(limit)
-                                .collect();
-                            let result = json!({"records":records});
-                            Ok(json!({
-                                "content":[{"type":"text","text":result.to_string()}],
-                                "structuredContent":result
-                            }))
-                        }
-                        "bridge_history" => {
-                            require(policy.history)?;
-                            if n != 1 {
-                                return Err(Error::Invalid);
-                            }
-                            let limit = a["limit"]
-                                .as_u64()
-                                .filter(|x| (1..=100).contains(x))
-                                .ok_or(Error::Invalid)?
-                                as usize;
-                            let entries = dot.history(scope, limit)?;
-                            if entries.len() > limit {
-                                return Err(Error::Remote);
+                            if let Some(query) = query {
+                                entries.retain(|entry| entry.to_lowercase().contains(&query));
+                                entries.drain(..entries.len().saturating_sub(limit));
                             }
                             let mut remaining = record_budget(&q["id"]);
                             let total = entries.len();
@@ -865,7 +870,10 @@ mod tests {
             ..Fake::default()
         };
         let search = mcp_call(&mut server, &db, "bridge_search", json!({"query":"solved"}));
-        assert_eq!(search["error"]["code"], -32602);
+        let found = &search["result"]["structuredContent"]["records"][0];
+        assert_eq!(found["requestId"], "r");
+        assert_eq!(found["replyCount"], 2);
+        assert!(found["omittedMessages"].is_number());
         let receipt = mcp_call(&mut server, &db, "bridge_receipt", json!({"requestId":"r"}));
         assert_eq!(receipt["result"]["content"][1], image().mcp());
         let history = mcp_call(&mut server, &db, "bridge_history", json!({"limit":1}));
@@ -913,14 +921,12 @@ mod tests {
         server.ready = true;
         let answer = "\u{1}".repeat(65536);
         let db = Fake {
-            records: vec![
-                json!({
-                    "requestId":"r", "receipt":{"request_id":"req_remote","status":"Complete"},
-                    "text":"\u{2}".repeat(65536),
-                    "messages":[{"kind":"Final","text":answer}]
-                })
-                .to_string(),
-            ],
+            records: vec![json!({
+                "requestId":"r", "receipt":{"request_id":"req_remote","status":"Complete"},
+                "text":"\u{2}".repeat(65536),
+                "messages":[{"kind":"Final","text":answer}]
+            })
+            .to_string()],
             ..Fake::default()
         };
         let history = mcp_call(&mut server, &db, "bridge_history", json!({"limit":1}));
@@ -944,6 +950,16 @@ mod tests {
                 .collect(),
             ..Fake::default()
         };
+        let latest = mcp_call(
+            &mut server,
+            &db,
+            "bridge_search",
+            json!({"query":"complete","limit":1}),
+        );
+        assert_eq!(
+            latest["result"]["structuredContent"]["records"][0]["requestId"],
+            "9"
+        );
         let history = mcp_call(&mut server, &db, "bridge_history", json!({"limit":10}));
         let result = &history["result"];
         let data = &result["structuredContent"];
@@ -1062,7 +1078,7 @@ mod tests {
 
     #[test]
     fn mcp_and_acp_support_25_mib_aggregate_attachments_and_keep_old_bounds() {
-        use base64::{Engine, engine::general_purpose::STANDARD};
+        use base64::{engine::general_purpose::STANDARD, Engine};
         use std::cell::RefCell;
 
         struct BigFake {
@@ -1407,11 +1423,7 @@ mod tests {
                 "bridge_search"
             ]
         );
-        assert!(
-            tools[0]["inputSchema"]["properties"]
-                .get("files")
-                .is_none()
-        );
+        assert!(tools[0]["inputSchema"]["properties"].get("files").is_none());
         let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"message_dot","arguments":{"requestId":"r","text":"hi","files":[{"name":"a.txt","mimeType":"text/plain","data":"YQ=="}]}}});
         let mut out = Vec::new();
         server
@@ -1423,6 +1435,8 @@ mod tests {
         );
         assert_eq!(db.claims.get(), 0);
 
+        let denied = mcp_call(&mut server, &db, "bridge_reopen", json!({"requestId":"r"}));
+        assert_eq!(denied["error"]["code"], -32003);
         let mut fresh = Server::remote_mcp(scope, policy);
         let mut out = Vec::new();
         let history = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bridge_history","arguments":{"limit":1}}});

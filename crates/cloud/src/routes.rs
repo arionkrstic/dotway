@@ -665,6 +665,35 @@ impl Routes {
     }
 }
 
+// Recovery must not turn an old profile pin into current authorization.
+pub(super) fn recoverable(c: &Cloud, routes: Option<&Routes>, l: &Ledger, e: &Entry) -> bool {
+    let s = &e.session;
+    if c.check(l, s).is_err()
+        || !c.local_access_enabled()
+        || l.routing.paused
+        || l.routing.revoked.contains(&s.agent)
+        || !matches!(e.receipt.status, Status::Admitted | Status::Complete)
+    {
+        return false;
+    }
+    if !l.routing.pins.contains_key(&s.agent) {
+        // Direct Cloud::dispatch has no host policy.
+        return true;
+    }
+    // Remote bearer sessions are neither local MCP nor registered ACP sessions.
+    routes
+        .and_then(|r| r.profiles.get(&s.agent))
+        .is_some_and(|p| {
+            p.check(l).is_ok()
+                && p.policy.dot.send
+                && p.policy.channel.as_deref() == Some(e.channel.as_str())
+                && (s.session == "mcp"
+                    || l.routing
+                        .local_sessions
+                        .contains(&format!("{}:{}", s.agent, s.session)))
+        })
+}
+
 pub(super) fn file_call(c: &Cloud, t: &str, p: &Value) -> Result<Value> {
     let routes =
         c.0.routes

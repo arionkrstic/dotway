@@ -1112,10 +1112,46 @@ async fn run() {
         let keyed = json!({"request_id":id,"text":"follow-up","followup_key":"extra"});
         for args in [&late, &late, &keyed, &keyed] {
             let result = call("reply_to_app", args.clone()).await;
-            assert_eq!(result["result"]["structuredContent"]["accepted"], true, "{result}");
+            assert_eq!(
+                result["result"]["structuredContent"]["accepted"], true,
+                "{result}"
+            );
         }
         if mcp {
-            write(7, "tools/call", tool("bridge_receipt", json!({"requestId":"k"})));
+            let reopen = tool("bridge_reopen", json!({"requestId":"k"}));
+            write(
+                9,
+                "tools/call",
+                tool("bridge_reopen", json!({"requestId":id})),
+            );
+            assert!(read()["error"].is_object());
+            for n in [10, 11] {
+                write(n, "tools/call", reopen.clone());
+                let result = read();
+                let data = &result["result"]["structuredContent"];
+                assert_eq!(data["requestId"], "k", "{result}");
+                assert_eq!(data["receipt"]["request_id"], id);
+                assert_eq!(data["reopened"], true);
+            }
+            let list = call("list_requests", json!({"query":"HI","limit":1})).await;
+            let row = &list["result"]["structuredContent"]["requests"][0];
+            assert_eq!(row["request_id"], id, "{list}");
+            assert_eq!(row["preview"], "hi");
+            assert_eq!(row["reopened"], true);
+            write(
+                12,
+                "tools/call",
+                tool("bridge_search", json!({"query":"MCP result"})),
+            );
+            let search = read();
+            let found = &search["result"]["structuredContent"]["records"][0];
+            assert_eq!(found["reopened"], true, "{search}");
+            assert_thread(found, &late);
+            write(
+                7,
+                "tools/call",
+                tool("bridge_receipt", json!({"requestId":"k"})),
+            );
             assert_thread(&read()["result"]["structuredContent"]["record"], &late);
             write(4, "tools/call", msg);
             assert!(read()["error"].is_object());
@@ -1123,6 +1159,8 @@ async fn run() {
             let history = read();
             assert_thread(&history["result"]["structuredContent"]["records"][0], &late);
             host.pause(true).unwrap();
+            write(13, "tools/call", reopen);
+            assert!(read()["error"].is_object());
             write(
                 6,
                 "tools/call",
@@ -1137,7 +1175,8 @@ async fn run() {
                 json!({"sessionId":acp_id,"requestId":"k"}),
             );
             let receipt = read();
-            let record = serde_json::from_str(receipt["result"]["record"].as_str().unwrap()).unwrap();
+            let record =
+                serde_json::from_str(receipt["result"]["record"].as_str().unwrap()).unwrap();
             assert_thread(&record, &late);
         }
         late_replies.push(late);
@@ -1173,8 +1212,17 @@ async fn run() {
     let before = f.0.lock().unwrap().len();
     // Retry the earlier unkeyed answers after an intervening reply and restart.
     for late in &late_replies {
-        let result = rpc(&restarted, &t, "tools/call", tool("reply_to_app", late.clone())).await;
-        assert_eq!(result["result"]["structuredContent"]["accepted"], true, "{result}");
+        let result = rpc(
+            &restarted,
+            &t,
+            "tools/call",
+            tool("reply_to_app", late.clone()),
+        )
+        .await;
+        assert_eq!(
+            result["result"]["structuredContent"]["accepted"], true,
+            "{result}"
+        );
     }
     let retry = |mode, requests: Vec<Value>| {
         let ipc = h.listen("dev", mode).unwrap();
@@ -1218,7 +1266,14 @@ async fn run() {
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .find(|v| v["id"] == 2)
         .unwrap();
-    assert_thread(&receipt["result"]["structuredContent"]["record"], &late_replies[0]);
+    assert_thread(
+        &receipt["result"]["structuredContent"]["record"],
+        &late_replies[0],
+    );
+    assert_eq!(
+        receipt["result"]["structuredContent"]["record"]["reopened"],
+        true
+    );
     let text = receipt["result"]["content"][0]["text"].as_str().unwrap();
     assert_eq!(
         receipt["result"]["structuredContent"]["record"],
@@ -1263,7 +1318,11 @@ async fn run() {
     );
     for (i, role, text) in [
         (2, "user_message_chunk", "hi"),
-        (3, "agent_message_chunk", "from Dot\n\nACP result\n\nfollow-up"),
+        (
+            3,
+            "agent_message_chunk",
+            "from Dot\n\nACP result\n\nfollow-up",
+        ),
     ] {
         assert_eq!(frames[i]["method"], "session/update");
         assert_eq!(frames[i]["params"]["sessionId"], acp_id);
@@ -1426,6 +1485,25 @@ async fn run() {
         .count();
     assert_eq!(matched_cancels, 1, "{final_audit}");
     h.revoke("dev").unwrap();
+    let revoked = rpc(
+        &restarted,
+        &t,
+        "tools/call",
+        tool(
+            "reopen_request",
+            json!({"request_id":late_replies[0]["request_id"]}),
+        ),
+    )
+    .await;
+    assert!(revoked["error"].is_object(), "{revoked}");
+    let hidden = rpc(
+        &restarted,
+        &t,
+        "tools/call",
+        tool("list_requests", json!({})),
+    )
+    .await;
+    assert_eq!(hidden["result"]["structuredContent"]["requests"], json!([]));
     drop(h);
     assert_eq!(restarted.health().unwrap().completed, 2);
     let h = restarted.routes(&cfg).unwrap();

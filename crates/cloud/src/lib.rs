@@ -199,6 +199,9 @@ pub struct Receipt {
 struct Entry {
     #[serde(default)]
     delivered: bool,
+    // Independent of first-answer completion, delivery and file ownership.
+    #[serde(default)]
+    reopened: bool,
     session: Session,
     key: String,
     channel: String,
@@ -206,6 +209,15 @@ struct Entry {
     receipt: Receipt,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exchange: Option<Exchange>,
+}
+impl Entry {
+    fn reopen(&mut self) -> Result<()> {
+        if self.receipt.status != Status::Complete {
+            return Err(Error::Conflict);
+        }
+        self.reopened = true;
+        Ok(())
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct Incoming {
@@ -591,6 +603,7 @@ impl Cloud {
             };
             l.entries.push(Entry {
                 delivered: false,
+                reopened: false,
                 session: s.clone(),
                 key: key.into(),
                 channel: channel.into(),

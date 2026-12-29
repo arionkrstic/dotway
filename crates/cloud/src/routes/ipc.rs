@@ -395,7 +395,7 @@ impl Local {
                         .collect();
                     let record = json!({
                         "requestId":e.key,"receipt":e.receipt,
-                        "text":e.text,"messages":messages
+                        "text":e.text,"messages":messages,"reopened":e.reopened
                     });
                     if key.is_some()
                         && e.receipt.status == Status::Complete
@@ -607,6 +607,29 @@ impl a::Dot for Local {
             }
             thread::sleep(Duration::from_millis(150));
         }
+    }
+    fn reopen(&self, s: &a::Scope, key: &str) -> a::Result<Value> {
+        let policy = &self.p.policy;
+        if !matches!(self.mode, Protocol::Mcp) || !policy.dot.send || !policy.dot.history {
+            return Err(a::Error::Denied);
+        }
+        self.cloud
+            .update(|l| {
+                self.check(l, s)?;
+                let session = self.session(s);
+                let entry = l
+                    .entries
+                    .iter_mut()
+                    .find(|e| {
+                        e.session == session
+                            && e.key == key
+                            && policy.channel.as_deref() == Some(e.channel.as_str())
+                    })
+                    .ok_or(Error::Denied)?;
+                entry.reopen()?;
+                Ok(json!({"requestId":key,"receipt":entry.receipt,"reopened":entry.reopened}))
+            })
+            .map_err(|_| a::Error::Denied)
     }
     fn history(&self, s: &a::Scope, limit: usize) -> a::Result<Vec<String>> {
         self.records(s, None, limit)

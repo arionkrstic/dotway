@@ -46,7 +46,7 @@ To add another agent, open **Settings → Connect another agent**.
 
 Dot Way v0.2.4 and later support clients that accept a remote MCP server over Streamable HTTP with bearer authentication. Choose **Settings → Connect another agent → Remote agent**. Copy the server URL into the client’s MCP settings, then save the access token in its secure bearer-token field. Never paste the token into chat. Copy the test prompt into the agent’s chat and choose **Finish** once Dot Way confirms the reply.
 
-In source builds, **Connect another agent → Remote** also has guided setup for two hosted services, separate from Grok Build and Muse Code:
+Starting with v0.2.5, **Connect another agent → Remote** also has guided setup for two hosted services, separate from Grok Build and Muse Code:
 
 - **Grok Bot:** In Connect apps, add a custom Remote HTTPS connector. Paste the server URL and add an `Authorization` header. **Copy header value** includes `Bearer `, so paste it as-is.
 - **Muse:** Send **Copy setup prompt** to Muse to request a Custom Connector. Enter the raw token only if Muse offers a secure credential form. Stop if your account lacks secure remote MCP support.
@@ -64,6 +64,12 @@ Each remote agent can message Dot and read its own bridge history. Revoke access
 **Ask Dot** (after enabling session and task access for Hermes):
 
 > Ask Hermes to draft a 30-minute workshop outline using the second title. Show me the outline.
+
+## Continue a past request
+
+Ask Dot to “Find ATLAS6 in Dot Way, reopen it and post a progress update on that request.” Dot uses `list_requests` to find the event’s `request_id`, then `reopen_request`. Progress and the next answer stay on that thread.
+
+In Hermes or another local MCP client, use `bridge_history` or `bridge_search` to find the original client `requestId`, then `bridge_reopen` and `bridge_receipt`. The client and event IDs are different. Reopening doesn’t send another message, start work or grant permissions. It can’t restore a disconnected or revoked session. After updating, reconnect the client if the tools aren’t listed.
 
 ## Manage access
 

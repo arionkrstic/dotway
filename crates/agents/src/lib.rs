@@ -89,6 +89,9 @@ pub trait Dot {
     fn receipt(&self, _scope: &Scope, _request: &str) -> Result<String> {
         Err(Error::Unsupported)
     }
+    fn reopen(&self, _scope: &Scope, _request: &str) -> Result<Value> {
+        Err(Error::Unsupported)
+    }
     fn history(&self, scope: &Scope, limit: usize) -> Result<Vec<String>>;
 }
 #[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
