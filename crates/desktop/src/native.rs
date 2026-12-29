@@ -29,9 +29,25 @@ pub(crate) struct Health {
     pub agent_grant: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RemoteGrant {
+    pub id: String,
+    pub number: u32,
+    pub confirmed: bool,
+}
+
 #[derive(Default)]
 pub struct Desktop {
     pub(crate) setup_test: Option<crate::catalog::Test>,
+    pub(crate) remote_available: bool,
+    pub(crate) remote_grants: Vec<RemoteGrant>,
+    remote_labels: std::collections::BTreeMap<String, u32>,
+    next_remote_number: u32,
+    pub(crate) remote_setup_id: Option<String>,
+    pub(crate) remote_copied: bool,
+    pub(crate) remote_issuing: bool,
+    pub(crate) remote_attempt: u64,
+    pub(crate) remote_test: Option<String>,
     pub(crate) updates: crate::settings::Updates,
     pub(crate) window: Option<AppHandle<Desktop>>,
     pub(crate) confirm_restart: bool,
@@ -64,6 +80,25 @@ fn agent_prompt(helper: &std::path::Path) -> String {
         serde_json::json!({"command":helper.to_string_lossy(),"args":["--profile","mcp-local"]});
     format!(
         "Add Dot Way to this client as a local MCP server: {config}. Ask before changing settings, preserve other servers and reuse an identical configuration. Reconnect an existing Dot Way server before the test. Verify message_dot and bridge_receipt are listed on that server. If the connection drops after sending, reconnect and check bridge_receipt with the original requestId. Never automatically resend. If manual setup is needed, show the exact steps. Once tools are available, call message_dot once with a fresh UUID as requestId. Ask Dot to return Connected via reply_to_app with the event’s original request_id. If the reply is pending or times out in Hermes, run the configured executable once with --profile mcp-local --wait UUID (substitute the original UUID) using terminal background=true notify=true in this chat. On notification, read bridge_receipt with the original requestId. In other clients check bridge_receipt until final; never resend a pending request. Show the final reply. This is a one-off connectivity test, not a code handoff. Dot Way messaging needs no repository. Respect host policy on code transfers and explain any separate restriction. Preserve requested models and effort. For sensitive actions ask for an explicit Yes or No; never treat a reply as approval."
+    )
+}
+fn fresh_uuid() -> String {
+    let mut bytes: [u8; 16] = rand::random();
+    bytes[6] = bytes[6] & 0x0f | 0x40;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let raw = format!("{:032x}", u128::from_be_bytes(bytes));
+    format!(
+        "{}-{}-{}-{}-{}",
+        &raw[..8],
+        &raw[8..12],
+        &raw[12..16],
+        &raw[16..20],
+        &raw[20..]
+    )
+}
+fn remote_test_prompt(request_id: &str) -> String {
+    format!(
+        "Use the Dot Way remote MCP server I configured with my bearer token. Never ask for or print the token in chat. Verify message_dot and bridge_receipt are listed on that server. Call message_dot once with requestId {request_id} and ask Dot to return Connected via reply_to_app with the event’s original request_id. If the reply is pending or times out, check bridge_receipt with that same requestId until final. Never resend a pending request. Show the final reply. This one-off test only covers messaging and this session’s own bridge history."
     )
 }
 impl Desktop {
@@ -120,6 +155,239 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn leave_remote(&mut self) {
+        if self.remote_issuing {
+            let attempt = self.remote_attempt;
+            self.remote_attempt = self.remote_attempt.saturating_add(1);
+            if let Some(bridge) = &mut self.bridge {
+                bridge.dispatch(Action::CancelRemoteAgent { attempt });
+            }
+        }
+        self.remote_issuing = false;
+        self.remote_setup_id = None;
+        self.remote_copied = false;
+        self.remote_test = None;
+        self.notice = "";
+    }
+    pub(crate) fn open_remote(&mut self) {
+        self.leave_remote();
+        self.settings_page = crate::settings::SettingsPage::Remote;
+    }
+    pub(crate) fn start_another_remote(&mut self) {
+        self.leave_remote();
+    }
+    pub(crate) fn sync_remote(
+        &mut self,
+        available: bool,
+        raw: Vec<dotway_cloud::AgentCredentialStatus>,
+    ) {
+        self.remote_available = available;
+        let live: std::collections::BTreeSet<&str> = raw.iter().map(|g| g.id.as_str()).collect();
+        self.remote_labels.retain(|id, _| live.contains(id.as_str()));
+        let mut grants = Vec::with_capacity(raw.len());
+        for entry in raw {
+            let number = *self.remote_labels.entry(entry.id.clone()).or_insert_with(|| {
+                self.next_remote_number = self.next_remote_number.saturating_add(1);
+                self.next_remote_number
+            });
+            grants.push(RemoteGrant {
+                id: entry.id,
+                number,
+                confirmed: entry.confirmed,
+            });
+        }
+        grants.sort_by_key(|g| g.number);
+        self.remote_grants = grants;
+        if let Some(id) = self.remote_setup_id.as_deref() {
+            match self.remote_grants.iter().find(|g| g.id == id) {
+                None => {
+                    self.remote_setup_id = None;
+                    self.remote_copied = false;
+                    self.remote_test = None;
+                }
+                Some(g) if g.confirmed => {
+                    self.notice = "";
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    pub(crate) fn remote_setup_confirmed(&self) -> bool {
+        self.remote_setup_id.as_deref().is_some_and(|id| {
+            self.remote_grants
+                .iter()
+                .any(|g| g.id == id && g.confirmed)
+        })
+    }
+    fn write_remote_url(
+        &mut self,
+        write: impl FnOnce(&mut Copies, Zeroizing<String>, bool) -> Result<(), ()>,
+    ) -> Option<()> {
+        if write(&mut self.copies, Zeroizing::new(crate::REMOTE_MCP_URL.into()), false).is_ok() {
+            self.notice = "Server URL copied.";
+            Some(())
+        } else {
+            self.notice = "Couldn’t copy the server URL. Try again.";
+            None
+        }
+    }
+    pub(crate) fn copy_remote_url(&mut self) {
+        if rune::is_headless() {
+            return;
+        }
+        self.write_remote_url(Copies::put);
+    }
+    fn copy_remote_token_by_id(
+        &mut self,
+        id: &str,
+        write: impl FnOnce(&mut Copies, Zeroizing<String>, bool) -> Result<(), ()>,
+    ) -> Option<()> {
+        let Some(token) = self.bridge.as_mut().and_then(|b| b.remote_token(id)) else {
+            self.notice = "This token isn’t available to copy again. Create a new one or revoke it.";
+            return None;
+        };
+        if write(&mut self.copies, token, true).is_ok() {
+            self.remote_copied = true;
+            self.notice = "Access token copied.";
+            Some(())
+        } else {
+            self.remote_copied = false;
+            self.notice = "Couldn’t copy the access token. Try again.";
+            None
+        }
+    }
+    fn request_or_copy_remote_token(
+        &mut self,
+        write: impl FnOnce(&mut Copies, Zeroizing<String>, bool) -> Result<(), ()>,
+    ) -> Option<()> {
+        if self.remote_issuing {
+            return None;
+        }
+        if let Some(id) = self.remote_setup_id.clone() {
+            return self.copy_remote_token_by_id(&id, write);
+        }
+        if !self.remote_available {
+            self.notice = "Remote agents need an active relay connection.";
+            return None;
+        }
+        let Some(bridge) = &mut self.bridge else {
+            self.notice = "Remote agents need an active relay connection.";
+            return None;
+        };
+        self.remote_attempt = self.remote_attempt.saturating_add(1);
+        let attempt = self.remote_attempt;
+        self.remote_issuing = true;
+        self.remote_copied = false;
+        self.notice = "";
+        bridge.dispatch(Action::IssueRemoteAgent { attempt });
+        None
+    }
+    pub(crate) fn copy_remote_token(&mut self) {
+        if rune::is_headless() {
+            return;
+        }
+        self.request_or_copy_remote_token(Copies::put);
+    }
+    fn on_remote_issued_with(
+        &mut self,
+        attempt: u64,
+        result: Result<String, &'static str>,
+        write: impl FnOnce(&mut Copies, Zeroizing<String>, bool) -> Result<(), ()>,
+    ) {
+        if !self.remote_issuing || attempt != self.remote_attempt {
+            return;
+        }
+        self.remote_issuing = false;
+        match result {
+            Ok(id) => {
+                self.remote_setup_id = Some(id.clone());
+                if !self.remote_setup_confirmed() {
+                    self.copy_remote_token_by_id(&id, write);
+                }
+            }
+            Err(msg) => {
+                self.notice = msg;
+            }
+        }
+    }
+    pub(crate) fn on_remote_issued(&mut self, attempt: u64, result: Result<String, &'static str>) {
+        if rune::is_headless() {
+            if !self.remote_issuing || attempt != self.remote_attempt {
+                return;
+            }
+            self.remote_issuing = false;
+            match result {
+                Ok(id) => self.remote_setup_id = Some(id),
+                Err(msg) => self.notice = msg,
+            }
+            return;
+        }
+        self.on_remote_issued_with(attempt, result, Copies::put);
+    }
+    fn write_remote_prompt(
+        &mut self,
+        write: impl FnOnce(&mut Copies, Zeroizing<String>, bool) -> Result<(), ()>,
+    ) -> Option<()> {
+        if self.remote_setup_id.is_none() {
+            return None;
+        }
+        let key = self.remote_test.clone().unwrap_or_else(fresh_uuid);
+        let prompt = remote_test_prompt(&key);
+        if write(&mut self.copies, Zeroizing::new(prompt), false).is_ok() {
+            self.remote_test = Some(key);
+            self.notice = "Test prompt copied.";
+            Some(())
+        } else {
+            self.notice = "Couldn’t copy the test prompt. Try again.";
+            None
+        }
+    }
+    pub(crate) fn copy_remote_prompt(&mut self) {
+        if rune::is_headless() {
+            return;
+        }
+        self.write_remote_prompt(Copies::put);
+    }
+    pub(crate) fn cancel_remote_setup(&mut self) {
+        let pending_id = self
+            .remote_setup_id
+            .clone()
+            .filter(|_| !self.remote_setup_confirmed());
+        self.leave_remote();
+        self.copies.clear();
+        if let Some(id) = pending_id
+            && let Some(bridge) = &mut self.bridge
+        {
+            bridge.dispatch(Action::RevokeRemoteAgent { id });
+        }
+        self.settings_page = crate::settings::SettingsPage::Add;
+    }
+    pub(crate) fn revoke_remote(&mut self, id: String) {
+        if self.remote_setup_id.as_deref() == Some(id.as_str()) {
+            self.remote_setup_id = None;
+            self.remote_copied = false;
+            self.remote_test = None;
+            self.copies.clear();
+        }
+        self.notice = "";
+        if let Some(bridge) = &mut self.bridge {
+            bridge.dispatch(Action::RevokeRemoteAgent { id });
+        }
+    }
+    pub(crate) fn revoke_all_remote(&mut self) {
+        self.leave_remote();
+        self.copies.clear();
+        if let Some(bridge) = &mut self.bridge {
+            bridge.dispatch(Action::RevokeAllRemoteAgents);
+        }
+    }
+    pub(crate) fn finish_remote(&mut self) {
+        if self.remote_setup_confirmed() {
+            self.copies.clear();
+            self.open_settings();
+        }
+    }
+
     pub(crate) fn sign_in_result(&mut self, result: Result<&'static str, &'static str>) {
         if result.is_err() && matches!(self.state, ViewState::CompletingSignIn) {
             self.state = ViewState::AwaitOAuth;
@@ -138,6 +406,22 @@ impl Desktop {
             return;
         }
         self.confirm_restart = false;
+        if matches!(
+            state,
+            ViewState::Setup
+                | ViewState::Problem(_)
+                | ViewState::Expired
+                | ViewState::Register { .. }
+                | ViewState::AwaitOAuth
+                | ViewState::Pairing
+                | ViewState::AwaitSubscription
+                | ViewState::Offline
+                | ViewState::RouteConflict
+                | ViewState::Unavailable
+        ) {
+            self.leave_remote();
+            self.sync_remote(false, Vec::new());
+        }
         self.state = state;
         self.notice = "";
         self.copies.clear();
@@ -509,6 +793,188 @@ mod tests {
         d.apply(ViewState::Setup);
         assert_eq!(d.write_field(4, |_, _, _| panic!("must not write")), None);
     }
+
+    struct RemoteFixture {
+        events: Rc<RefCell<Vec<Action>>>,
+        tokens: Rc<RefCell<std::collections::BTreeMap<String, Zeroizing<String>>>>,
+    }
+    impl Bridge for RemoteFixture {
+        fn dispatch(&mut self, a: Action) {
+            self.events.borrow_mut().push(a);
+        }
+        fn remote_token(&mut self, id: &str) -> Option<Zeroizing<String>> {
+            self.tokens.borrow().get(id).cloned()
+        }
+    }
+
+    #[test]
+    fn remote_prompt_is_secret_free_and_uses_message_dot_and_receipt() {
+        assert_eq!(
+            crate::REMOTE_MCP_URL,
+            format!("{}/agent/mcp", dotway_cloud::RELAY_ORIGIN)
+        );
+        let req_id = fresh_uuid();
+        assert_eq!(req_id.len(), 36);
+        let prompt = remote_test_prompt(&req_id);
+        for required in [
+            req_id.as_str(),
+            "message_dot",
+            "bridge_receipt",
+            "reply_to_app",
+            "Connected",
+            "token",
+            "chat",
+        ] {
+            assert!(prompt.contains(required), "missing {required}");
+        }
+        for forbidden in ["mcp-local", "Bearer ", "dotway-stdio", &format!("{}.", "a".repeat(64))] {
+            assert!(!prompt.contains(forbidden), "unexpected {forbidden}");
+        }
+    }
+
+    #[test]
+    fn remote_copy_url_and_token_retry_without_duplicate_grants() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let tokens = Rc::new(RefCell::new(std::collections::BTreeMap::new()));
+        let mut d = Desktop {
+            bridge: Some(Box::new(RemoteFixture {
+                events: events.clone(),
+                tokens: tokens.clone(),
+            })),
+            remote_available: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            d.write_remote_url(|_, v, sensitive| {
+                assert!(!sensitive);
+                assert_eq!(v.as_str(), crate::REMOTE_MCP_URL);
+                Ok(())
+            }),
+            Some(())
+        );
+        assert_eq!(d.notice, "Server URL copied.");
+
+        // First click dispatches one single-flight grant issuance.
+        assert!(d.request_or_copy_remote_token(|_, _, _| panic!("not issued yet")).is_none());
+        assert!(d.remote_issuing);
+        // Second click while issuing does NOT dispatch a duplicate.
+        assert!(d.request_or_copy_remote_token(|_, _, _| panic!("in flight")).is_none());
+        assert_eq!(
+            *events.borrow(),
+            vec![Action::IssueRemoteAgent { attempt: 1 }]
+        );
+
+        let bearer = format!("{}.{}", "a".repeat(64), "b".repeat(43));
+        tokens
+            .borrow_mut()
+            .insert("grant-1".into(), Zeroizing::new(bearer.clone()));
+        // Stale attempt is ignored.
+        d.on_remote_issued(99, Ok("grant-stale".into()));
+        assert!(d.remote_issuing && d.remote_setup_id.is_none());
+
+        // Matching issuance sets grant id and attempts sensitive clipboard write.
+        d.on_remote_issued_with(1, Ok("grant-1".into()), |_, v, sensitive| {
+            assert!(sensitive);
+            assert_eq!(v.as_str(), bearer);
+            assert!(!v.starts_with("Bearer "));
+            Err(())
+        });
+        assert!(!d.remote_issuing);
+        assert_eq!(d.remote_setup_id.as_deref(), Some("grant-1"));
+        assert!(!d.remote_copied);
+        assert!(!d.notice.contains("copied") && !d.notice.contains(&bearer));
+
+        // Retry after clipboard failure copies the SAME grant without issuing a duplicate.
+        assert_eq!(
+            d.request_or_copy_remote_token(|_, v, sensitive| {
+                assert!(sensitive);
+                assert_eq!(v.as_str(), bearer);
+                Ok(())
+            }),
+            Some(())
+        );
+        assert!(d.remote_copied);
+        assert_eq!(d.notice, "Access token copied.");
+        assert_eq!(
+            *events.borrow(),
+            vec![Action::IssueRemoteAgent { attempt: 1 }]
+        );
+
+        // Copying test prompt succeeds non-sensitively and never leaks the token.
+        assert_eq!(
+            d.write_remote_prompt(|_, v, sensitive| {
+                assert!(!sensitive);
+                assert!(!v.contains(&bearer));
+                assert!(v.contains("message_dot") && v.contains("bridge_receipt"));
+                Ok(())
+            }),
+            Some(())
+        );
+        assert_eq!(d.notice, "Test prompt copied.");
+        assert!(d.remote_test.is_some());
+    }
+
+    #[test]
+    fn remote_concurrent_grants_confirm_cancel_and_finish_independently() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let tokens = Rc::new(RefCell::new(std::collections::BTreeMap::new()));
+        let mut d = Desktop {
+            bridge: Some(Box::new(RemoteFixture {
+                events: events.clone(),
+                tokens,
+            })),
+            remote_available: true,
+            settings: true,
+            settings_page: crate::settings::SettingsPage::Remote,
+            remote_setup_id: Some("grant-1".into()),
+            remote_copied: true,
+            ..Default::default()
+        };
+        let status = |id: &str, confirmed: bool| dotway_cloud::AgentCredentialStatus {
+            id: id.into(),
+            profile: "local".into(),
+            session: id.into(),
+            confirmed,
+        };
+        d.sync_remote(true, vec![status("grant-2", true), status("grant-1", false)]);
+        assert!(!d.remote_setup_confirmed());
+        assert_eq!(
+            d.remote_grants.iter().map(|g| (g.id.as_str(), g.number, g.confirmed)).collect::<Vec<_>>(),
+            vec![("grant-2", 1, true), ("grant-1", 2, false)]
+        );
+        // Order stays stable across polls.
+        d.sync_remote(true, vec![status("grant-1", true), status("grant-2", true)]);
+        assert!(d.remote_setup_confirmed());
+        assert_eq!(
+            d.remote_grants.iter().map(|g| (g.id.as_str(), g.number)).collect::<Vec<_>>(),
+            vec![("grant-2", 1), ("grant-1", 2)]
+        );
+        // Finish opens Settings and clears setup state while leaving grants active.
+        d.finish_remote();
+        assert_eq!(d.settings_page, crate::settings::SettingsPage::Main);
+        assert!(d.remote_setup_id.is_none());
+
+        // Cancel on an unconfirmed grant revokes only that grant and navigates back.
+        d.open_remote();
+        d.remote_setup_id = Some("grant-3".into());
+        d.sync_remote(true, vec![status("grant-2", true), status("grant-3", false)]);
+        d.cancel_remote_setup();
+        assert_eq!(d.settings_page, crate::settings::SettingsPage::Add);
+        assert!(d.remote_setup_id.is_none());
+        assert_eq!(
+            *events.borrow(),
+            vec![Action::RevokeRemoteAgent {
+                id: "grant-3".into()
+            }]
+        );
+
+        // Unavailable route fails closed and never dispatches issuance.
+        events.borrow_mut().clear();
+        d.open_remote();
+        d.remote_available = false;
+        assert!(d.request_or_copy_remote_token(|_, _, _| panic!("must fail closed")).is_none());
+        assert!(events.borrow().is_empty());
+    }
 }
 
 fn settings_scene(s: &mut Desktop) {
@@ -546,6 +1012,44 @@ fn setup_scene(s: &mut Desktop, done: bool) {
         s.setup_test = Some(crate::catalog::Test::new(agent));
         if done {
             s.health.confirmed = s.setup_test;
+        }
+    }
+}
+fn remote_scene(s: &mut Desktop, mode: &str) {
+    if rune::is_headless() {
+        settings_scene(s);
+        s.gateway = dotway_cloud::RELAY_ORIGIN.into();
+        s.settings_page = crate::settings::SettingsPage::Remote;
+        s.remote_available = mode != "unavailable";
+        let status = |id: &str, confirmed: bool| dotway_cloud::AgentCredentialStatus {
+            id: id.into(),
+            profile: "local".into(),
+            session: id.into(),
+            confirmed,
+        };
+        match mode {
+            "waiting" => {
+                s.remote_setup_id = Some("fixture-grant-1".into());
+                s.remote_copied = true;
+                s.sync_remote(true, vec![status("fixture-grant-1", false)]);
+            }
+            "multiple" => {
+                s.remote_setup_id = Some("fixture-grant-2".into());
+                s.remote_copied = true;
+                s.sync_remote(
+                    true,
+                    vec![
+                        status("fixture-grant-1", true),
+                        status("fixture-grant-2", false),
+                    ],
+                );
+            }
+            "done" => {
+                s.remote_setup_id = Some("fixture-grant-1".into());
+                s.remote_copied = true;
+                s.sync_remote(true, vec![status("fixture-grant-1", true)]);
+            }
+            _ => {}
         }
     }
 }
@@ -600,6 +1104,11 @@ pub fn app(bridge: Option<Box<dyn Bridge>>) -> App<Desktop> {
             }),
             ("agent-done", |s| setup_scene(s, true)),
             ("agent-waiting", |s| setup_scene(s, false)),
+            ("remote-setup", |s| remote_scene(s, "setup")),
+            ("remote-waiting", |s| remote_scene(s, "waiting")),
+            ("remote-multiple", |s| remote_scene(s, "multiple")),
+            ("remote-done", |s| remote_scene(s, "done")),
+            ("remote-unavailable", |s| remote_scene(s, "unavailable")),
             ("agent-access", |s| {
                 if rune::is_headless() {
                     settings_scene(s);

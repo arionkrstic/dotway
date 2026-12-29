@@ -19,6 +19,8 @@ pub const CHATGPT_REDIRECT: &str = "https://chatgpt.com/connector_platform_oauth
 
 pub const PLUGINS: &str = "https://chatgpt.com/plugins";
 
+pub const REMOTE_MCP_URL: &str = "https://dotway.arionkrstic.dev/agent/mcp";
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     #[cfg(feature = "relay")]
@@ -36,6 +38,16 @@ pub enum Action {
         profile: &'static str,
         request: String,
     },
+    IssueRemoteAgent {
+        attempt: u64,
+    },
+    CancelRemoteAgent {
+        attempt: u64,
+    },
+    RevokeRemoteAgent {
+        id: String,
+    },
+    RevokeAllRemoteAgents,
     Finish,
     Reset,
     Dot(bool),
@@ -192,6 +204,9 @@ pub trait Bridge: 'static {
     fn attach(&mut self, _handle: rune::AppHandle<Desktop>) {}
     fn dispatch(&mut self, action: Action);
     fn client_secret(&mut self) -> Option<Zeroizing<String>> {
+        None
+    }
+    fn remote_token(&mut self, _id: &str) -> Option<Zeroizing<String>> {
         None
     }
 }

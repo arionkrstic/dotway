@@ -110,6 +110,16 @@ fn render_onboarding() {
             "Connect another agent",
             r#"[{"t":0.2,"type":"tap","key":"add-agent"},{"t":0.55,"type":"tap","key":"client-muse"},{"t":0.95,"type":"tap","key":"back"}]"#,
         ),
+        ("remote-setup", "Copy access token", ""),
+        ("remote-waiting", "Copy test prompt", ""),
+        ("remote-multiple", "Revoke all", ""),
+        ("remote-done", "Connection successful!", ""),
+        ("remote-unavailable", "relay connection", ""),
+        (
+            "remote-back",
+            "Connect another agent",
+            r#"[{"t":0.2,"type":"tap","key":"add-agent"},{"t":0.55,"type":"tap","key":"client-remote"},{"t":0.95,"type":"tap","key":"back"}]"#,
+        ),
         (
             "scope",
             "Session access",
@@ -180,7 +190,7 @@ fn render_onboarding() {
     ] {
         for (scenario, expected, script) in scenarios {
             // Settling would hide a checkmark or action that animates despite reduced motion.
-            if early && !matches!(scenario, "subscribed" | "active" | "done") {
+            if early && !matches!(scenario, "subscribed" | "active" | "done" | "remote-done") {
                 continue;
             }
             let suffix = if early { "-reduced-early" } else { "" };
@@ -216,6 +226,12 @@ fn render_onboarding() {
                     | "muse"
                     | "grok"
                     | "agent-back"
+                    | "remote-setup"
+                    | "remote-waiting"
+                    | "remote-multiple"
+                    | "remote-done"
+                    | "remote-unavailable"
+                    | "remote-back"
                     | "confirm"
                     | "cancel-restart"
                     | "subscription"
@@ -258,6 +274,7 @@ fn render_onboarding() {
                             | "muse"
                             | "grok"
                             | "agent-back"
+                            | "remote-back"
                             | "settings-bottom"
                             | "settings-back"
                             | "reset-review"
@@ -364,13 +381,43 @@ fn render_onboarding() {
                 ],
                 "details" => &["back", "reset", "change-gateway"],
                 "scope" => &["back", "desktop-chats", "desktop-posts", "desktop-wake"],
-                "add" | "agent-back" => &[
+                "add" | "agent-back" | "remote-back" => &[
                     "back",
                     "client-muse",
                     "client-grok",
                     "client-pi",
                     "client-other",
+                    "client-remote",
                 ],
+                "remote-setup" => &[
+                    "back",
+                    "copy-remote-url",
+                    "copy-remote-token",
+                    "copy-remote-prompt",
+                ],
+                "remote-waiting" => &[
+                    "back",
+                    "copy-remote-url",
+                    "copy-remote-token",
+                    "copy-remote-prompt",
+                    "cancel-remote",
+                    "active-remote-grants",
+                    "revoke-remote-1",
+                ],
+                "remote-multiple" => &[
+                    "back",
+                    "copy-remote-url",
+                    "copy-remote-token",
+                    "copy-remote-prompt",
+                    "cancel-remote",
+                    "active-remote-grants",
+                    "revoke-remote-1",
+                    "revoke-remote-2",
+                    "revoke-all-remote",
+                    "new-remote-grant",
+                ],
+                "remote-done" => &["back", "finish-remote", "confirmed"],
+                "remote-unavailable" => &["back"],
                 "grok" | "muse" => &["back", "copy-setup"],
                 "reset-review" => &["cancel-reset", "confirm-reset"],
                 "subscribed" => &["next", "settings", "confirmed"],
@@ -407,6 +454,7 @@ fn render_onboarding() {
                     .unwrap_or_else(|| panic!("{stem:?}: missing {key}"));
                 [0, 1, 2, 3].map(|i: usize| node["rect"][i].as_f64().unwrap())
             };
+            let scrollable_remote = matches!(scenario, "remote-waiting" | "remote-multiple");
             let content_bounds = if scrollable_settings {
                 let [px, py, pw, ph] = rect4("page");
                 let [cx, cy, cw, ch] = rect4("content");
@@ -452,6 +500,10 @@ fn render_onboarding() {
                     "{stem:?}: missing bottom padding under author"
                 );
                 Some((cy, ch))
+            } else if scrollable_remote {
+                let [cx, cy, cw, ch] = rect4("content");
+                assert!(cx >= 0. && cx + cw <= width && cw > 0. && ch > 0.);
+                Some((cy, ch))
             } else {
                 None
             };
@@ -478,7 +530,9 @@ fn render_onboarding() {
                     assert!(y >= 572., "Expected footer: {node}");
                 }
                 let in_vertical_bounds = match content_bounds {
-                    Some((cy, ch)) => y >= cy && y + h <= cy + ch,
+                    Some((cy, ch)) => {
+                        (*key == "back" && y >= 0. && y + h <= 40.) || (y >= cy && y + h <= cy + ch)
+                    }
                     None => (*key == "back" || y >= 40.) && y + h <= 640.,
                 };
                 assert!(
@@ -628,6 +682,68 @@ fn render_onboarding() {
             }
             assert!(json.contains(expected), "{scenario} missing {expected}");
             assert!(!json.contains("Client secret copied"));
+            if scenario.starts_with("remote-") {
+                for forbidden in ["Bearer ", "mcp-local", "fixture-grant-"] {
+                    assert!(!json.contains(forbidden), "{stem:?}: unexpected {forbidden}");
+                }
+            }
+            if scenario == "remote-setup" {
+                for required in [
+                    dotway_desktop::REMOTE_MCP_URL,
+                    "bearer-token",
+                    "session",
+                    "message Dot",
+                    "own history",
+                ] {
+                    assert!(json.contains(required), "{stem:?}: missing {required}");
+                }
+                for absent in ["Active grants", "Revoke", "Cancel"] {
+                    assert!(!json.contains(absent), "{stem:?}: unexpected {absent}");
+                }
+            }
+            if scenario == "remote-waiting" {
+                for required in ["Active grants", "Remote agent 1", "Waiting", "Revoke", "Cancel"] {
+                    assert!(json.contains(required), "{stem:?}: missing {required}");
+                }
+                assert!(!json.contains("Connection successful!"));
+            }
+            if scenario == "remote-multiple" {
+                for required in [
+                    "Remote agent 1",
+                    "Remote agent 2",
+                    "Confirmed",
+                    "Waiting",
+                    "Revoke all",
+                    "Create another token",
+                ] {
+                    assert!(json.contains(required), "{stem:?}: missing {required}");
+                }
+            }
+            if scenario == "remote-done" {
+                for required in [
+                    "Connection successful!",
+                    "Finish",
+                    "Your agent received Dot’s reply.",
+                ] {
+                    assert!(json.contains(required), "{stem:?}: missing {required}");
+                }
+                for absent in [
+                    "Copy test prompt",
+                    "Copy access token",
+                    "Copy server URL",
+                    "Active grants",
+                    "Revoke",
+                    "copied",
+                ] {
+                    assert!(!json.contains(absent), "{stem:?}: unexpected {absent}");
+                }
+            }
+            if scenario == "remote-unavailable" {
+                assert!(json.contains("Remote agents need an active relay connection."));
+                for absent in ["Copy access token", "Copy test prompt"] {
+                    assert!(!json.contains(absent), "{stem:?}: unexpected {absent}");
+                }
+            }
         }
     }
 }

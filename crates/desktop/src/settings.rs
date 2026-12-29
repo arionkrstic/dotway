@@ -168,6 +168,7 @@ impl Desktop {
     }
 
     pub(crate) fn open_settings(&mut self) {
+        self.leave_remote();
         self.setup_test = None;
         self.settings_page = SettingsPage::Main;
         self.confirm_reset = false;
@@ -203,6 +204,10 @@ impl Desktop {
                 self.setup_test = None;
                 self.settings_page = SettingsPage::Add;
                 self.notice = "";
+            }
+            SettingsPage::Remote => {
+                self.leave_remote();
+                self.settings_page = SettingsPage::Add;
             }
             _ => self.open_settings(),
         }
@@ -470,6 +475,7 @@ pub(crate) enum SettingsPage {
     Connection,
     Add,
     Client(Agent),
+    Remote,
     Scope,
 }
 
@@ -540,8 +546,12 @@ impl crate::view::Style {
             .press(t.press)
             .motion(self.spring)
             .on_press(move |s: &mut Desktop| {
-                s.settings_page = page;
-                s.notice = "";
+                if page == SettingsPage::Remote {
+                    s.open_remote();
+                } else {
+                    s.settings_page = page;
+                    s.notice = "";
+                }
             })
             .child(text(label).font(type_::BODY).color(t.text).grow(1.))
             .child(
@@ -562,6 +572,7 @@ impl crate::view::Style {
             SettingsPage::Add => "Connect another agent",
             SettingsPage::Scope => "Session access",
             SettingsPage::Client(agent) => agent.name(),
+            SettingsPage::Remote => "Remote agent",
         };
         let mut header = row().center_y().child(
             text(title)
@@ -581,7 +592,9 @@ impl crate::view::Style {
                 .child(text("Connected").font(type_::BODY).color(t.text_secondary));
         }
         let mut panel = col().gap(14.).child(header);
-        if !s.notice.is_empty() {
+        if !s.notice.is_empty()
+            && !(s.settings_page == SettingsPage::Remote && s.remote_setup_confirmed())
+        {
             panel = panel.child(self.info(s.notice));
         }
         match s.settings_page {
@@ -589,6 +602,7 @@ impl crate::view::Style {
             SettingsPage::Connection => panel.child(self.connection_details(s)),
             SettingsPage::Add => panel.child(self.choose_agent(s)),
             SettingsPage::Client(agent) => panel.child(self.connect_agent(s, agent)),
+            SettingsPage::Remote => panel.child(self.remote_agent(s)),
             SettingsPage::Scope => panel.child(self.session_scope(s)),
         }
     }
@@ -609,6 +623,14 @@ impl crate::view::Style {
                         SettingsPage::Client(agent),
                     ));
                 }
+            }
+            if !tested {
+                any = true;
+                group = group.child(self.settings_link(
+                    "client-remote",
+                    "Remote agent",
+                    SettingsPage::Remote,
+                ));
             }
             if any {
                 panel = if tested {
@@ -679,6 +701,215 @@ impl crate::view::Style {
         } else {
             panel.child(self.info(agent.adapter_hint()))
         }
+    }
+    fn active_remote_grants(&self, s: &Desktop) -> Option<El> {
+        if s.remote_grants.is_empty() {
+            return None;
+        }
+        let t = self.t;
+        let mut list = col().radius(10.).fill(t.card);
+        for grant in &s.remote_grants {
+            let id = grant.id.clone();
+            let title = format!("Remote agent {}", grant.number);
+            let revoke_label = format!("Revoke {title}");
+            let status = if grant.confirmed {
+                "Confirmed"
+            } else {
+                "Waiting"
+            };
+            let revoke = row()
+                .key(format!("revoke-remote-{}", grant.number))
+                .role("button")
+                .label(revoke_label)
+                .focusable(true)
+                .press_on_return()
+                .focus_ring(2., 2., t.indicator)
+                .cursor(Cursor::Pointer)
+                .radius(6.)
+                .px(12.)
+                .h(36.)
+                .center()
+                .fill(t.bg)
+                .hover(t.hover)
+                .press(t.press)
+                .motion(self.spring)
+                .on_press(move |s: &mut Desktop| s.revoke_remote(id.clone()))
+                .child(text("Revoke").font(type_::TITLE).color(t.text));
+            list = list.child(
+                row()
+                    .key(format!("remote-grant-{}", grant.number))
+                    .min_h(50.)
+                    .px(14.)
+                    .gap(10.)
+                    .center_y()
+                    .child(
+                        text(title)
+                            .font(type_::BODY)
+                            .color(t.text)
+                            .grow(1.)
+                            .min_w(0.)
+                            .truncate(),
+                    )
+                    .child(text(status).font(type_::LABEL).color(t.text_secondary))
+                    .child(revoke),
+            );
+        }
+        let mut section = col()
+            .key("active-remote-grants")
+            .gap(9.)
+            .child(text("Active grants").font(type_::TITLE).color(t.text))
+            .child(list);
+        if s.remote_grants.len() >= 2 {
+            section = section.child(
+                self.button(
+                    "revoke-all-remote",
+                    "Revoke all",
+                    false,
+                    true,
+                    Desktop::revoke_all_remote,
+                )
+                .fill(t.card)
+                .h(44.),
+            );
+        }
+        Some(section)
+    }
+    fn remote_agent(&self, s: &Desktop) -> El {
+        let t = self.t;
+        if s.remote_setup_confirmed() {
+            return col()
+                .gap(16.)
+                .child(row().center().child(self.checkmark(60.)))
+                .child(self.heading("Connection successful!"))
+                .child(self.info("Your agent received Dot’s reply."))
+                .child(
+                    self.button("finish-remote", "Finish", true, true, Desktop::finish_remote)
+                        .h(48.),
+                );
+        }
+        let has_grant = s.remote_setup_id.is_some();
+        if !s.remote_available && !has_grant && !s.remote_issuing {
+            let mut panel = col().gap(16.).child(self.info(
+                "Remote agents need an active relay connection.",
+            ));
+            if let Some(grants) = self.active_remote_grants(s) {
+                panel = panel.child(grants);
+            }
+            return panel;
+        }
+        let mut copy_url = self
+            .button(
+                "copy-remote-url",
+                "Copy server URL",
+                false,
+                true,
+                Desktop::copy_remote_url,
+            )
+            .h(44.);
+        copy_url = copy_url.fill(t.card);
+        let token_label = if s.remote_issuing {
+            "Creating access token…"
+        } else {
+            "Copy access token"
+        };
+        let token_enabled = !s.remote_issuing && (has_grant || s.remote_available);
+        let mut copy_token = self
+            .button(
+                "copy-remote-token",
+                token_label,
+                !has_grant,
+                token_enabled,
+                Desktop::copy_remote_token,
+            )
+            .h(48.);
+        if has_grant && token_enabled {
+            copy_token = copy_token.fill(t.card);
+        }
+        let copy_prompt = self
+            .button(
+                "copy-remote-prompt",
+                "Copy test prompt",
+                has_grant,
+                has_grant,
+                Desktop::copy_remote_prompt,
+            )
+            .h(48.);
+        let status = if s.remote_issuing {
+            "Creating an access token…"
+        } else if has_grant && s.remote_test.is_some() {
+            "Waiting for Dot’s reply…"
+        } else if has_grant && s.remote_copied {
+            "Token copied. Paste the test prompt into chat."
+        } else if has_grant {
+            "Copy the access token to finish connecting."
+        } else {
+            "We’ll check when this agent receives Dot’s reply."
+        };
+        let mut panel = col()
+            .gap(12.)
+            .child(self.info(
+                "It can message Dot and read its own history. Access lasts for this session only.",
+            ))
+            .child(
+                col()
+                    .gap(6.)
+                    .child(
+                        col()
+                            .px(14.)
+                            .py(10.)
+                            .radius(10.)
+                            .fill(t.card)
+                            .gap(2.)
+                            .child(text("Server URL").font(type_::LABEL).color(t.text_secondary))
+                            .child(
+                                text(crate::REMOTE_MCP_URL)
+                                    .font(type_::BODY)
+                                    .color(t.text)
+                                    .wrap(),
+                            ),
+                    )
+                    .child(copy_url),
+            )
+            .child(
+                col()
+                    .gap(6.)
+                    .child(self.info(
+                        "Paste the token into your agent’s bearer-token setting. Keep it out of chat.",
+                    ))
+                    .child(copy_token),
+            )
+            .child(copy_prompt)
+            .child(self.info(status).min_h(20.));
+        if s.remote_issuing || has_grant {
+            panel = panel.child(
+                self.button(
+                    "cancel-remote",
+                    "Cancel",
+                    false,
+                    true,
+                    Desktop::cancel_remote_setup,
+                )
+                .fill(t.card)
+                .h(42.),
+            );
+        }
+        if let Some(grants) = self.active_remote_grants(s) {
+            panel = panel.child(grants);
+        }
+        if has_grant && !s.remote_issuing && s.remote_available {
+            panel = panel.child(
+                self.button(
+                    "new-remote-grant",
+                    "Create another token",
+                    false,
+                    true,
+                    Desktop::start_another_remote,
+                )
+                .fill(t.card)
+                .h(44.),
+            );
+        }
+        panel
     }
     fn session_scope(&self, s: &Desktop) -> El {
         let h = s.health;
@@ -1418,5 +1649,102 @@ mod tests {
             let status = style.settings(&s);
             assert!(find(&status, "check-updates").is_some());
         }
+    }
+
+    #[test]
+    fn remote_agent_row_and_views_follow_ui_and_secret_rules() {
+        fn find<'a>(node: &'a El, key: &str) -> Option<&'a El> {
+            if node.key_ref() == Some(key) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| find(child, key))
+        }
+        let mut s = Desktop::default();
+        s.settings = true;
+        s.finished = true;
+        s.health = crate::native::Health {
+            online: true,
+            authorized: true,
+            subscribed: true,
+            local: true,
+            adapters: Some(Agent::Muse.bit()),
+            ..Default::default()
+        };
+        let t = rune::tok::theme(true);
+        let style = crate::view::Style {
+            t,
+            spring: rune::Spring::NONE,
+        };
+        // Picker row sits directly after Another MCP client.
+        s.settings_page = SettingsPage::Add;
+        let picker = style.settings(&s);
+        let group = &picker.children[1].children[0];
+        let keys: Vec<_> = group.children.iter().filter_map(El::key_ref).collect();
+        let other = keys.iter().position(|k| *k == "client-other").unwrap();
+        assert_eq!(keys.get(other + 1), Some(&"client-remote"));
+
+        // Guided setup before issuing a grant: Copy test prompt stays disabled until grant exists.
+        s.settings_page = SettingsPage::Remote;
+        s.remote_available = true;
+        let setup = style.settings(&s);
+        assert!(find(&setup, "copy-remote-url").unwrap().cold.focus.enabled);
+        assert!(find(&setup, "copy-remote-token").unwrap().cold.focus.enabled);
+        assert!(!find(&setup, "copy-remote-prompt").unwrap().cold.focus.enabled);
+        assert!(find(&setup, "active-remote-grants").is_none());
+        assert!(find(&setup, "cancel-remote").is_none());
+
+        // Waiting with multiple concurrent grants.
+        s.remote_setup_id = Some("grant-1".into());
+        s.remote_copied = true;
+        s.sync_remote(
+            true,
+            vec![
+                dotway_cloud::AgentCredentialStatus {
+                    id: "grant-1".into(),
+                    profile: "local".into(),
+                    session: "grant-1".into(),
+                    confirmed: false,
+                },
+                dotway_cloud::AgentCredentialStatus {
+                    id: "grant-2".into(),
+                    profile: "local".into(),
+                    session: "grant-2".into(),
+                    confirmed: true,
+                },
+            ],
+        );
+        let waiting = style.settings(&s);
+        assert!(find(&waiting, "cancel-remote").unwrap().cold.focus.enabled);
+        assert!(find(&waiting, "copy-remote-prompt").unwrap().cold.focus.enabled);
+        assert!(find(&waiting, "copy-remote-token").unwrap().cold.focus.enabled);
+        assert!(find(&waiting, "active-remote-grants").is_some());
+        assert!(find(&waiting, "revoke-remote-1").unwrap().cold.focus.enabled);
+        assert!(find(&waiting, "revoke-remote-2").unwrap().cold.focus.enabled);
+        assert!(find(&waiting, "revoke-all-remote").unwrap().cold.focus.enabled);
+        assert!(find(&waiting, "new-remote-grant").unwrap().cold.focus.enabled);
+
+        // Success view shows only Finish and checkmark, hiding prompt/token/revoke.
+        s.sync_remote(
+            true,
+            vec![dotway_cloud::AgentCredentialStatus {
+                id: "grant-1".into(),
+                profile: "local".into(),
+                session: "grant-1".into(),
+                confirmed: true,
+            }],
+        );
+        let done = style.settings(&s);
+        assert!(find(&done, "finish-remote").unwrap().cold.focus.enabled);
+        assert!(find(&done, "confirmed").is_some());
+        assert!(find(&done, "copy-remote-prompt").is_none());
+        assert!(find(&done, "copy-remote-token").is_none());
+        assert!(find(&done, "active-remote-grants").is_none());
+
+        // Unavailable route fails closed on issuing while still allowing revocation.
+        s.open_remote();
+        s.remote_available = false;
+        let unavailable = style.settings(&s);
+        assert!(find(&unavailable, "copy-remote-token").is_none());
+        assert!(find(&unavailable, "revoke-remote-1").is_some());
     }
 }

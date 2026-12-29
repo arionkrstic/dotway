@@ -248,6 +248,9 @@ struct Fake {
     preferences: Option<Preferences>,
     policy: Option<&'static str>,
     fail: bool,
+    remote_ready: bool,
+    remote_seq: u64,
+    remote_grants: Vec<dotway_cloud::AgentCredentialStatus>,
     lease_chats: bool,
     lease_posts: bool,
     lease_wake: bool,
@@ -352,6 +355,41 @@ impl Backend for Fake {
         self.lease_wake = false;
         self.lease_prompts = false;
         self.lease_files = false;
+        self.remote_grants.clear();
+    }
+    fn remote_available(&self) -> bool {
+        self.remote_ready && self.allowed
+    }
+    fn issue_remote_grant(&mut self) -> Result<(String, Zeroizing<String>), Fault> {
+        if !self.remote_available() {
+            return Err(REMOTE_UNAVAILABLE);
+        }
+        self.remote_seq += 1;
+        let id = format!("grant-{}", self.remote_seq);
+        let token = Zeroizing::new(format!("{}.b{:042}", "a".repeat(64), self.remote_seq));
+        self.remote_grants.push(dotway_cloud::AgentCredentialStatus {
+            id: id.clone(),
+            profile: "local".into(),
+            session: id.clone(),
+            confirmed: false,
+        });
+        Ok((id, token))
+    }
+    fn remote_grants(&self) -> Result<Vec<dotway_cloud::AgentCredentialStatus>, Fault> {
+        Ok(self.remote_grants.clone())
+    }
+    fn revoke_remote_grant(&mut self, id: &str) -> Result<(), Fault> {
+        let before = self.remote_grants.len();
+        self.remote_grants.retain(|g| g.id != id);
+        if self.remote_grants.len() == before {
+            Err(REMOTE_UNAVAILABLE)
+        } else {
+            Ok(())
+        }
+    }
+    fn revoke_all_remote_grants(&mut self) -> Result<(), Fault> {
+        self.remote_grants.clear();
+        Ok(())
     }
 }
 
@@ -684,4 +722,73 @@ fn reset_invalidates_old_lease_before_worker_receives_it() {
     assert_eq!(action, Action::Reset);
     assert!(!current.load(SeqCst));
     assert!(!Arc::ptr_eq(&old, &current));
+}
+
+#[test]
+fn remote_grant_requires_authorized_local_and_available_route() {
+    let mut h = Host::new(Fake::default());
+    assert!(!h.remote_available());
+    assert!(h.issue_remote_grant().is_err());
+
+    let mut h = Host::new(Fake {
+        saved: true,
+        auth: true,
+        sub: true,
+        remote_ready: true,
+        ..Default::default()
+    });
+    h.step(enable_saved());
+    assert!(!h.allowed);
+    assert!(!h.remote_available());
+    assert!(h.issue_remote_grant().is_err());
+
+    h.step(Action::Permission(true));
+    assert!(h.remote_available());
+    let (id1, tok1) = h.issue_remote_grant().unwrap();
+    let (id2, tok2) = h.issue_remote_grant().unwrap();
+    assert_ne!(id1, id2);
+    assert_ne!(tok1.as_str(), tok2.as_str());
+    assert!(!tok1.starts_with("Bearer "));
+    assert_eq!(h.remote_grants().unwrap().len(), 2);
+
+    h.io.remote_ready = false;
+    assert!(!h.remote_available());
+    assert!(h.issue_remote_grant().is_err());
+    // Revocation still succeeds when issuing is unavailable.
+    h.revoke_remote_grant(&id1).unwrap();
+    assert_eq!(h.remote_grants().unwrap().len(), 1);
+    assert_eq!(h.remote_grants().unwrap()[0].id, id2);
+    h.revoke_all_remote_grants().unwrap();
+    assert!(h.remote_grants().unwrap().is_empty());
+}
+
+#[test]
+fn cancel_remote_attempt_fences_prior_attempts_without_blocking_next() {
+    let mut service = Service::default();
+    service.dispatch(Action::CancelRemoteAgent { attempt: 1 });
+    assert_eq!(service.remote_min_attempt.load(SeqCst), 2);
+    service.dispatch(Action::CancelRemoteAgent { attempt: 0 });
+    assert_eq!(service.remote_min_attempt.load(SeqCst), 2);
+    service.remote_tokens
+        .lock()
+        .unwrap()
+        .insert("g1".into(), Zeroizing::new("secret-token".into()));
+    assert!(service.remote_token("g1").is_some());
+    service.dispatch(Action::Retry);
+    assert!(service.remote_tokens.lock().unwrap().is_empty());
+}
+
+#[test]
+fn remote_actions_debug_never_contains_bearer_tokens() {
+    for action in [
+        Action::IssueRemoteAgent { attempt: 7 },
+        Action::CancelRemoteAgent { attempt: 7 },
+        Action::RevokeRemoteAgent {
+            id: "opaque-grant-id".into(),
+        },
+        Action::RevokeAllRemoteAgents,
+    ] {
+        let rendered = format!("{action:?}");
+        assert!(!rendered.contains("Bearer "));
+    }
 }

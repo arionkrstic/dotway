@@ -667,3 +667,284 @@ fn relay_roundtrip(http: &str) {
     assert_ne!(refresh, rotated);
     task.abort();
 }
+
+#[cfg(feature = "relay")]
+#[tokio::test]
+async fn live_remote_grants_require_relay_local_profile_and_confirm_per_grant() {
+    use std::collections::HashMap;
+    struct SubEcho(Arc<Mutex<Vec<dotway_cloud::Webhook>>>);
+    impl Transport for SubEcho {
+        fn post(&self, w: dotway_cloud::Webhook) -> Result<dotway_cloud::Response, Error> {
+            let body: Value = serde_json::from_slice(&w.body).unwrap();
+            let reply = if body["type"] == "subscription.verify" || body.get("challenge").is_some()
+            {
+                json!({"challenge": body["challenge"]})
+            } else {
+                self.0.lock().unwrap().push(w);
+                json!({"ok": true})
+            };
+            Ok(dotway_cloud::Response {
+                status: 200,
+                body: reply,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_path = dir.path().join("relay.sqlite");
+    let mut identity = Identity::fresh();
+    identity.bind_relay(&ledger_path).unwrap();
+    let device_id = identity.id.clone();
+    assert!(dotway_cloud::valid_device_id(&device_id));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let cloud = identity
+        .open(
+            &ledger_path,
+            dotway_cloud::RELAY_ORIGIN,
+            crate::CHATGPT_REDIRECT,
+            Arc::new(|_| true),
+            Arc::new(SubEcho(events.clone())),
+        )
+        .unwrap();
+
+    // OAuth + event subscription using synthetic transport only.
+    let router = cloud.router();
+    let verifier = random();
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
+    let auth_res = router
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/authorize?response_type=code&client_id={device_id}&redirect_uri={}&state=s1&resource={}/mcp&scope=events:read%20messages:reply&code_challenge_method=S256&code_challenge={challenge}",
+                crate::CHATGPT_REDIRECT,
+                dotway_cloud::RELAY_ORIGIN
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_res.status(), 303);
+    let loc = Url::parse(auth_res.headers()["location"].to_str().unwrap()).unwrap();
+    let params: HashMap<_, _> = loc.query_pairs().into_owned().collect();
+    let code = &params["code"];
+    let tok_res = router
+        .clone()
+        .oneshot(
+            Request::post("/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=authorization_code&code={code}&client_id={device_id}&client_secret={}&redirect_uri={}&resource={}/mcp&code_verifier={verifier}",
+                    identity.secret,
+                    crate::CHATGPT_REDIRECT,
+                    dotway_cloud::RELAY_ORIGIN
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tok_json = json_response(tok_res).await;
+    let oauth = tok_json["access_token"].as_str().unwrap().to_owned();
+    let sub_res = router
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header("authorization", format!("Bearer {oauth}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "events/subscribe",
+                        "params": {
+                            "name": "app.message.created",
+                            "arguments": {},
+                            "delivery": {
+                                "mode": "webhook",
+                                "url": "https://receiver.example/hook",
+                                "secret": format!("whsec_{}", base64::engine::general_purpose::STANDARD.encode([7; 32])),
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let sub_json = json_response(sub_res).await;
+    assert!(sub_json["result"]["id"].is_string(), "{sub_json}");
+
+    let ui = crate::app(None).handle();
+    let mut live = Live::new(ui, None, Arc::default());
+    let entry = keyring::Entry::new("app.dotbridge.desktop", "test-unused-never-written").unwrap();
+    live.store = Some(Store {
+        _lock: File::create(dir.path().join("lock")).unwrap(),
+        entry,
+        identity,
+        path: ledger_path,
+    });
+    live.cloud = Some(cloud.clone());
+    live.address = ADDRESS.into(); // Non-relay route must fail closed.
+    live.listening = true;
+    live.lease = Some(Lease {
+        chats: Arc::default(),
+        posts: Arc::default(),
+        wake: Arc::default(),
+        prompts: Arc::default(),
+        session: Arc::new(AtomicBool::new(true)),
+        cancel: Arc::default(),
+    });
+    live.front.lock().unwrap().link = Some(Ok(true));
+    assert!(!live.remote_available());
+    assert!(live.issue_remote_grant().is_err());
+    assert!(!cloud.agent_access_enabled());
+
+    // Switch to paired relay, but link still reconnecting -> fail closed.
+    live.address = dotway_cloud::RELAY_ORIGIN.into();
+    live.front.lock().unwrap().link = Some(Ok(false));
+    assert!(!live.remote_available());
+    assert!(live.issue_remote_grant().is_err());
+
+    // Link verified, but no "local" profile attached -> fail closed and leave switch off.
+    live.front.lock().unwrap().link = Some(Ok(true));
+    let missing_policy = json!({
+        "owner": OWNER,
+        "profiles": [{"id": "mcp-local", "channel": "default", "workspace": dir.path(), "dot": {"send": true, "history": true}}]
+    });
+    let wrong_routes = cloud
+        .desktop_routes(missing_policy.to_string().as_bytes(), Arc::new(|| true))
+        .unwrap();
+    assert!(live.issue_remote_grant().is_err());
+    assert!(!cloud.agent_access_enabled());
+    drop(wrong_routes);
+
+    // Attach proper "local" profile.
+    let policy = json!({
+        "owner": OWNER,
+        "profiles": [{"id": "local", "channel": "default", "workspace": dir.path(), "dot": {"send": true, "history": true}}]
+    });
+    let _routes = cloud
+        .desktop_routes(policy.to_string().as_bytes(), Arc::new(|| true))
+        .unwrap();
+    assert!(live.remote_available());
+
+    let (id1, bearer1) = live.issue_remote_grant().unwrap();
+    let (id2, bearer2) = live.issue_remote_grant().unwrap();
+    assert_ne!(id1, id2);
+    assert!(!bearer1.starts_with("Bearer "));
+    let raw1 = bearer1.strip_prefix(&format!("{device_id}.")).unwrap().to_owned();
+    let raw2 = bearer2.strip_prefix(&format!("{device_id}.")).unwrap().to_owned();
+    assert_eq!(raw1.len(), 43);
+    assert_eq!(raw2.len(), 43);
+    assert_eq!(live.remote_grants().unwrap().len(), 2);
+    assert!(
+        live.remote_grants()
+            .unwrap()
+            .iter()
+            .all(|g| g.profile == "local" && !g.confirmed)
+    );
+
+    // Ping/discovery does NOT confirm either grant.
+    let ping_res = router
+        .clone()
+        .oneshot(
+            Request::post("/agent/mcp")
+                .header("authorization", format!("Bearer {raw2}"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ping_res.status(), 200);
+    assert!(live.remote_grants().unwrap().iter().all(|g| !g.confirmed));
+
+    // Send message_dot on grant 2, deliver Final reply via Dot reply_to_app, confirm via bridge_receipt.
+    let router_send = router.clone();
+    let raw2_send = raw2.clone();
+    let send_task = tokio::spawn(async move {
+        router_send
+            .oneshot(
+                Request::post("/agent/mcp")
+                    .header("authorization", format!("Bearer {raw2_send}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "message_dot",
+                                "arguments": {"requestId": "req-remote-1", "text": "Reply Connected"}
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    let request_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(req) = events.lock().unwrap().first() {
+                let payload: Value = serde_json::from_slice(&req.body).unwrap();
+                if let Some(rid) = payload["data"]["request_id"].as_str() {
+                    break rid.to_owned();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let reply_res = router
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header("authorization", format!("Bearer {oauth}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "reply_to_app",
+                            "arguments": {"request_id": request_id, "text": "Connected"}
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply_res.status(), 200);
+    let send_res = send_task.await.unwrap();
+    assert_eq!(send_res.status(), 200);
+
+    let grants = live.remote_grants().unwrap();
+    assert!(!grants.iter().find(|g| g.id == id1).unwrap().confirmed);
+    assert!(grants.iter().find(|g| g.id == id2).unwrap().confirmed);
+
+    // Revoking grant 2 keeps grant 1 active.
+    live.revoke_remote_grant(&id2).unwrap();
+    assert!(cloud.agent_access_enabled());
+    let grants = live.remote_grants().unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].id, id1);
+
+    // Revoking the last grant turns agent_access off.
+    live.revoke_remote_grant(&id1).unwrap();
+    assert!(!cloud.agent_access_enabled());
+    assert!(live.remote_grants().unwrap().is_empty());
+
+    // Permission(false) revokes active remote grants.
+    let (_id3, _) = live.issue_remote_grant().unwrap();
+    assert!(cloud.agent_access_enabled());
+    live.permission(false).unwrap();
+    assert!(!cloud.agent_access_enabled());
+    assert!(live.remote_grants().unwrap().is_empty());
+}

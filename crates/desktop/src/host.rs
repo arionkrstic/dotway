@@ -28,6 +28,7 @@ const OFFLINE: Fault = "Could not verify the public address. Check the route and
 const STORAGE: Fault =
     "Unlock your system keyring and check access to the Dot Way data folder. Then try again.";
 const STOPPED: Fault = "Connection stopped.";
+const REMOTE_UNAVAILABLE: Fault = "Remote agents need an active relay connection.";
 const OWNER: &str = "desktop";
 
 struct Registration {
@@ -87,6 +88,21 @@ trait Backend {
     }
     fn health(&mut self) -> Result<(), Fault> {
         Ok(())
+    }
+    fn remote_available(&self) -> bool {
+        false
+    }
+    fn issue_remote_grant(&mut self) -> Result<(String, Zeroizing<String>), Fault> {
+        Err(REMOTE_UNAVAILABLE)
+    }
+    fn remote_grants(&self) -> Result<Vec<dotway_cloud::AgentCredentialStatus>, Fault> {
+        Ok(Vec::new())
+    }
+    fn revoke_remote_grant(&mut self, _id: &str) -> Result<(), Fault> {
+        Err(REMOTE_UNAVAILABLE)
+    }
+    fn revoke_all_remote_grants(&mut self) -> Result<(), Fault> {
+        Err(REMOTE_UNAVAILABLE)
     }
 }
 
@@ -153,6 +169,24 @@ impl<B: Backend> Host<B> {
         self.files = false;
         self.reviewing = false;
         self.authorized = false;
+    }
+    fn remote_available(&self) -> bool {
+        self.authorized && self.allowed && self.io.remote_available()
+    }
+    fn issue_remote_grant(&mut self) -> Result<(String, Zeroizing<String>), Fault> {
+        if !self.remote_available() {
+            return Err(REMOTE_UNAVAILABLE);
+        }
+        self.io.issue_remote_grant()
+    }
+    fn remote_grants(&self) -> Result<Vec<dotway_cloud::AgentCredentialStatus>, Fault> {
+        self.io.remote_grants()
+    }
+    fn revoke_remote_grant(&mut self, id: &str) -> Result<(), Fault> {
+        self.io.revoke_remote_grant(id)
+    }
+    fn revoke_all_remote_grants(&mut self) -> Result<(), Fault> {
+        self.io.revoke_all_remote_grants()
     }
     fn step(&mut self, a: Action) -> ViewState {
         self.try_step(a).unwrap_or_else(|error| {
@@ -392,6 +426,7 @@ impl Gate {
 }
 
 type Secret = Arc<Mutex<Option<Zeroizing<String>>>>;
+type RemoteTokens = Arc<Mutex<std::collections::BTreeMap<String, Zeroizing<String>>>>;
 #[derive(Default)]
 pub struct Service {
     agents: Option<Box<dyn Agents>>,
@@ -399,6 +434,8 @@ pub struct Service {
     worker: Option<thread::JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
     secret: Secret,
+    remote_tokens: RemoteTokens,
+    remote_min_attempt: Arc<std::sync::atomic::AtomicU64>,
 }
 impl Service {
     pub fn connected() -> Self {
@@ -440,6 +477,8 @@ impl Bridge for Service {
         self.tx = Some(tx);
         let agents = self.agents.take();
         let secret = self.secret.clone();
+        let remote_tokens = self.remote_tokens.clone();
+        let remote_min_attempt = self.remote_min_attempt.clone();
         self.worker = Some(thread::spawn(move || {
             let mut h = Host::new(Live::new(ui.clone(), agents, secret));
             let mut probe = None;
@@ -488,6 +527,76 @@ impl Bridge for Service {
                     }
                     continue;
                 }
+                if matches!(action, Action::CancelRemoteAgent { .. }) {
+                    continue;
+                }
+                if let Action::IssueRemoteAgent { attempt } = action {
+                    if cancel.load(SeqCst) || attempt < remote_min_attempt.load(SeqCst) {
+                        continue;
+                    }
+                    let issued = h.issue_remote_grant();
+                    if cancel.load(SeqCst) || attempt < remote_min_attempt.load(SeqCst) {
+                        if let Ok((id, _)) = issued {
+                            let _ = h.revoke_remote_grant(&id);
+                        }
+                        continue;
+                    }
+                    let outcome = match issued {
+                        Ok((id, token)) => {
+                            if let Ok(mut map) = remote_tokens.lock() {
+                                map.insert(id.clone(), token);
+                                Ok(id)
+                            } else {
+                                let _ = h.revoke_remote_grant(&id);
+                                Err(REMOTE_UNAVAILABLE)
+                            }
+                        }
+                        Err(msg) => Err(msg),
+                    };
+                    let remote_available = h.remote_available();
+                    let remote_grants = h.remote_grants().unwrap_or_default();
+                    ui.update(move |s, _| {
+                        if !cancel.load(SeqCst) {
+                            s.sync_remote(remote_available, remote_grants);
+                            s.on_remote_issued(attempt, outcome);
+                        }
+                    });
+                    continue;
+                }
+                if let Action::RevokeRemoteAgent { id } = action {
+                    if let Ok(mut map) = remote_tokens.lock() {
+                        map.remove(&id);
+                    }
+                    let revoked = h.revoke_remote_grant(&id);
+                    let remote_available = h.remote_available();
+                    let remote_grants = h.remote_grants().unwrap_or_default();
+                    ui.update(move |s, _| {
+                        if !cancel.load(SeqCst) {
+                            s.sync_remote(remote_available, remote_grants);
+                            if let Err(msg) = revoked {
+                                s.notice = msg;
+                            }
+                        }
+                    });
+                    continue;
+                }
+                if action == Action::RevokeAllRemoteAgents {
+                    if let Ok(mut map) = remote_tokens.lock() {
+                        map.clear();
+                    }
+                    let revoked = h.revoke_all_remote_grants();
+                    let remote_available = h.remote_available();
+                    let remote_grants = h.remote_grants().unwrap_or_default();
+                    ui.update(move |s, _| {
+                        if !cancel.load(SeqCst) {
+                            s.sync_remote(remote_available, remote_grants);
+                            if let Err(msg) = revoked {
+                                s.notice = msg;
+                            }
+                        }
+                    });
+                    continue;
+                }
                 h.io.cancel = cancel.clone();
                 let reset = action == Action::Reset;
                 let disconnected = action == Action::Retry;
@@ -495,6 +604,18 @@ impl Bridge for Service {
                 let mut state = h.step(action);
                 if !h.allowed {
                     probe = None;
+                    if let Ok(mut map) = remote_tokens.lock() {
+                        map.clear();
+                    }
+                }
+                let remote_available = h.remote_available();
+                let remote_grants = h.remote_grants().unwrap_or_default();
+                if let Ok(mut map) = remote_tokens.lock() {
+                    map.retain(|id, _| {
+                        remote_grants
+                            .iter()
+                            .any(|g| g.id == *id && !g.confirmed)
+                    });
                 }
                 let (metrics, finished, tested, delivered) =
                     h.io.report(
@@ -574,6 +695,7 @@ impl Bridge for Service {
                                 s.health.files = false;
                                 s.health.authorized = false;
                                 s.health.subscribed = false;
+                                s.sync_remote(false, Vec::new());
                             } else {
                                 s.health = health;
                                 s.health.confirmed = s.setup_test.filter(|test| {
@@ -581,6 +703,7 @@ impl Bridge for Service {
                                         .as_ref()
                                         .is_some_and(|(profile, key)| test.matches(profile, key))
                                 });
+                                s.sync_remote(remote_available, remote_grants);
                             }
                             if !s.health.local {
                                 s.setup_test = None;
@@ -620,16 +743,30 @@ impl Bridge for Service {
                 last = Some(tag);
             }
             h.stop();
+            if let Ok(mut map) = remote_tokens.lock() {
+                map.clear();
+            }
         }));
     }
     fn dispatch(&mut self, a: Action) {
         if a == Action::Quit {
             self.shutdown();
+            if let Ok(mut map) = self.remote_tokens.lock() {
+                map.clear();
+            }
+            return;
+        }
+        if let Action::CancelRemoteAgent { attempt } = a {
+            self.remote_min_attempt
+                .fetch_max(attempt.saturating_add(1), SeqCst);
             return;
         }
         if matches!(a, Action::Retry | Action::StartOver | Action::Reset) {
             self.cancel.store(true, SeqCst);
             self.cancel = Arc::default();
+            if let Ok(mut map) = self.remote_tokens.lock() {
+                map.clear();
+            }
         }
         if let Some(tx) = &self.tx {
             let _ = tx.send((a, self.cancel.clone()));
@@ -637,5 +774,8 @@ impl Bridge for Service {
     }
     fn client_secret(&mut self) -> Option<Zeroizing<String>> {
         self.secret.lock().ok()?.clone()
+    }
+    fn remote_token(&mut self, id: &str) -> Option<Zeroizing<String>> {
+        self.remote_tokens.lock().ok()?.get(id).cloned()
     }
 }

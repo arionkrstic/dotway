@@ -741,7 +741,9 @@ impl Backend for Live {
     fn suspend(&mut self) -> Result<(), Fault> {
         // Disabling local_access terminates the IPC accept loop. Pause the
         // pinned profile gate instead; only this same lease can resume.
-        self.cloud.as_ref().ok_or(STOPPED)?.set_dot_access(false);
+        let cloud = self.cloud.as_ref().ok_or(STOPPED)?;
+        cloud.set_agent_access(false);
+        cloud.set_dot_access(false);
         self.lease
             .as_ref()
             .ok_or(STOPPED)?
@@ -822,6 +824,7 @@ impl Backend for Live {
         if !on {
             self.listening = false;
             if let Some(cloud) = &self.cloud {
+                cloud.set_agent_access(false);
                 cloud.set_file_access(false);
                 cloud.set_dot_access(false);
                 cloud.set_local_access(false);
@@ -876,6 +879,99 @@ impl Backend for Live {
         if !self.cancel.load(SeqCst) {
             self.store = None;
         }
+    }
+    fn remote_available(&self) -> bool {
+        #[cfg(feature = "relay")]
+        {
+            let Some(store) = &self.store else {
+                return false;
+            };
+            let Some(cloud) = &self.cloud else {
+                return false;
+            };
+            self.address == dotway_cloud::RELAY_ORIGIN
+                && store.identity.relay_key.is_some()
+                && dotway_cloud::valid_device_id(&store.identity.id)
+                && self.listening
+                && cloud.local_access_enabled()
+                && self.lease.as_ref().is_some_and(Lease::active)
+                && self.front.lock().unwrap().link == Some(Ok(true))
+        }
+        #[cfg(not(feature = "relay"))]
+        {
+            false
+        }
+    }
+    fn issue_remote_grant(&mut self) -> Result<(String, Zeroizing<String>), Fault> {
+        if !self.remote_available() {
+            return Err(REMOTE_UNAVAILABLE);
+        }
+        let (authorized, subscribed) = self.status()?;
+        if !authorized || !subscribed {
+            return Err(REMOTE_UNAVAILABLE);
+        }
+        let store = self.store.as_ref().ok_or(REMOTE_UNAVAILABLE)?;
+        let cloud = self.cloud.as_ref().ok_or(REMOTE_UNAVAILABLE)?;
+        let had_access = cloud.agent_access_enabled();
+        cloud.set_agent_access(true);
+        let cred = match cloud.issue_agent_credential("local") {
+            Ok(cred) => cred,
+            Err(_) => {
+                if !had_access
+                    && cloud
+                        .agent_credentials()
+                        .is_ok_and(|list| list.is_empty())
+                {
+                    cloud.set_agent_access(false);
+                }
+                return Err(REMOTE_UNAVAILABLE);
+            }
+        };
+        let valid_token = cred.token.len() == 43
+            && cred
+                .token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !valid_token || !dotway_cloud::valid_device_id(&store.identity.id) {
+            let _ = cloud.revoke_agent_credential(&cred.id);
+            if !had_access
+                && cloud
+                    .agent_credentials()
+                    .is_ok_and(|list| list.is_empty())
+            {
+                cloud.set_agent_access(false);
+            }
+            return Err(REMOTE_UNAVAILABLE);
+        }
+        let bearer = Zeroizing::new(format!("{}.{}", store.identity.id, cred.token));
+        Ok((cred.id, bearer))
+    }
+    fn remote_grants(&self) -> Result<Vec<dotway_cloud::AgentCredentialStatus>, Fault> {
+        let Some(cloud) = &self.cloud else {
+            return Ok(Vec::new());
+        };
+        cloud.agent_credentials().map_err(|_| STORAGE)
+    }
+    fn revoke_remote_grant(&mut self, id: &str) -> Result<(), Fault> {
+        let cloud = self.cloud.as_ref().ok_or(REMOTE_UNAVAILABLE)?;
+        cloud
+            .revoke_agent_credential(id)
+            .map_err(|_| "Couldn’t revoke that remote access token.")?;
+        if cloud
+            .agent_credentials()
+            .is_ok_and(|list| list.is_empty())
+        {
+            cloud.set_agent_access(false);
+        }
+        Ok(())
+    }
+    fn revoke_all_remote_grants(&mut self) -> Result<(), Fault> {
+        let cloud = self.cloud.as_ref().ok_or(REMOTE_UNAVAILABLE)?;
+        cloud
+            .revoke_all_agent_credentials()
+            .map_err(|_| "Couldn’t revoke remote access tokens.")?;
+        cloud.set_agent_access(false);
+        Ok(())
     }
 }
 impl Drop for Live {
