@@ -19,6 +19,10 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from importlib.util import find_spec
+
+if __name__ != '__main__' and find_spec('persistence') is None:
+    raise unittest.SkipTest('Report delivery requires the managed Hermes interpreter')
 
 from persistence.conversation.messages import NewMessage, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import NewSession
