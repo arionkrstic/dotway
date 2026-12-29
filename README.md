@@ -21,7 +21,7 @@
 
 ## Get started
 
-**The app starts offline.** Pairing makes a plugin endpoint publicly reachable. It does not give Dot control of your agents. The default relay uses an outbound connection, so you don't need port forwarding or a Tailscale account. Cloudflare processes plugin traffic, including credentials and messages, over TLS. If you prefer another route, see [Other connections](#other-connections) before pairing.
+**First launch is offline.** Once you finish pairing with the default relay, Dot Way reconnects when you open the app. Turn off **Bridge connection** in Settings to stay offline until you turn it back on. Pairing makes a plugin endpoint publicly reachable. It does not give Dot control of your agents. The default relay uses an outbound connection, so you don't need port forwarding or a Tailscale account. Cloudflare processes plugin traffic, including credentials and messages, over TLS. If you prefer another route, see [Other connections](#other-connections) before pairing.
 
 On non-Debian Linux, use the `DotWay-Linux-<architecture>.tar.gz` binary archive, not GitHub’s source archive. Extract it and run `./"Dot Way/Dot Way"`. You need compatible glibc and desktop libraries. To build the archive locally, run `python3 tools/package.py` without `--installer`.
 

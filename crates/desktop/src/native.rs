@@ -321,6 +321,44 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "relay")]
+    fn paired_bridge_launch_honors_manual_off_and_restarts_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("bridge-off");
+        for (change, enabled) in [
+            (None, true),
+            (Some(false), false),
+            (None, false),
+            (Some(true), true),
+            (None, true),
+        ] {
+            if change.is_some() {
+                crate::settings::tray_policy(&marker, change).unwrap();
+            }
+            let events = Rc::new(RefCell::new(vec![]));
+            let mut d = Desktop {
+                bridge: Some(Box::new(Fixture(events.clone()))),
+                ..Default::default()
+            };
+            let on = crate::settings::tray_policy(&marker, None).unwrap();
+            d.restore_relay(on);
+            d.restore_relay(on);
+            assert!(d.settings && d.finished);
+            assert_eq!(d.starting, enabled);
+            assert_eq!(events.borrow().len(), usize::from(enabled));
+            if enabled {
+                assert_eq!(
+                    events.borrow()[0],
+                    Action::Enable {
+                        route: crate::Route::Relay,
+                        origin: None
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn approval_survives_pending_polls_until_confirmation_failure_or_cancel() {
         use ViewState::*;
         let events = Rc::new(RefCell::new(vec![]));

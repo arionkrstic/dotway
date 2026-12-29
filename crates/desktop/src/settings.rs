@@ -123,7 +123,7 @@ pub(crate) fn initial_login() -> bool {
     dirs::data_local_dir()
         .is_some_and(|dir| first_login(&dir.join("DotBridge/login-initialized"), apply))
 }
-fn tray_policy(path: &std::path::Path, change: Option<bool>) -> std::io::Result<bool> {
+pub(crate) fn tray_policy(path: &std::path::Path, change: Option<bool>) -> std::io::Result<bool> {
     use std::fs;
     match change {
         Some(true) if path.try_exists()? => fs::remove_file(path)?,
@@ -138,6 +138,15 @@ fn tray_policy(path: &std::path::Path, change: Option<bool>) -> std::io::Result<
     }
     Ok(!path.try_exists()?)
 }
+#[cfg(feature = "relay")]
+pub(crate) fn relay_enabled(change: Option<bool>) -> Option<bool> {
+    if rune::is_headless() {
+        return change.or(Some(true));
+    }
+    let path = dirs::data_local_dir()?.join("DotBridge/bridge-off");
+    tray_policy(&path, change).ok()
+}
+
 pub(crate) fn close_to_tray(change: Option<bool>) -> Option<bool> {
     if rune::is_headless() {
         return change.or(Some(true));
@@ -211,7 +220,30 @@ impl Desktop {
             self.send(Action::Dot(false));
         }
     }
+    #[cfg(feature = "relay")]
+    pub(crate) fn restore_relay(&mut self, enabled: bool) {
+        if self.finished
+            || !matches!(self.state, ViewState::Setup)
+            || self.model.route != crate::Route::Relay
+        {
+            return;
+        }
+        self.gateway = dotway_cloud::RELAY_ORIGIN.into();
+        self.finished = true;
+        self.open_settings();
+        if enabled && let Some(action) = self.model.request() {
+            self.send(action);
+        }
+    }
     fn set_connected(&mut self, on: bool) {
+        #[cfg(feature = "relay")]
+        if self.model.route == crate::Route::Relay && relay_enabled(Some(on)) != Some(on) {
+            if !on {
+                self.send(Action::Retry);
+            }
+            self.notice = "Couldn’t save the bridge setting.";
+            return;
+        }
         if on {
             if let Some(a) = self.model.request() {
                 self.send(a);
@@ -416,7 +448,9 @@ impl Desktop {
 }
 // Access permissions are independent of connection health.
 fn connection_status(s: &Desktop) -> Option<&'static str> {
-    if !s.health.online {
+    if s.starting && matches!(s.state, ViewState::Checking) {
+        Some("Connecting…")
+    } else if !s.health.online {
         Some("Offline")
     } else if s.health.reconnecting {
         Some("Reconnecting…")
@@ -745,7 +779,7 @@ impl crate::view::Style {
         let mut connection = group().child(self.settings_switch(
             "connected",
             "Bridge connection",
-            h.online,
+            h.online || (s.starting && matches!(s.state, ViewState::Checking)),
             Desktop::set_connected,
         ));
         if let Some(issue) = connection_status(s) {

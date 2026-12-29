@@ -453,13 +453,8 @@ impl Bridge for Service {
             }
             #[cfg(feature = "relay")]
             if !rune::is_headless() && live::completed_relay() {
-                ui.update(|s, _| {
-                    if matches!(s.state, ViewState::Setup) && s.model.route == Route::Relay {
-                        s.gateway = dotway_cloud::RELAY_ORIGIN.into();
-                        s.finished = true;
-                        s.open_settings();
-                    }
-                });
+                let enabled = crate::settings::relay_enabled(None) == Some(true);
+                ui.update(move |s, _| s.restore_relay(enabled));
             }
             let cloud = route::cloud_installed();
             ui.update(move |s, _| s.cloud_installed = cloud);
@@ -616,6 +611,7 @@ impl Bridge for Service {
                             }
                             // A new start can be queued before the previous teardown completes.
                             if changed && !(disconnected && s.starting) {
+                                s.starting = false;
                                 s.apply(state)
                             }
                         }
