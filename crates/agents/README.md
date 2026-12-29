@@ -71,8 +71,11 @@ malformed JSON or oversized frames terminate the stream. Keep stdout protocol-on
   never native Dot history. `bridge_history` and `bridge_receipt` also expose
   `structuredContent.records` and `structuredContent.record`, respectively.
   With history permission, `bridge_search {query, limit?}` filters the last
-  100 scoped records case-insensitively and returns matching strings under
-  `records`. The optional result limit is 1–100.
+  100 scoped records case-insensitively. Read `structuredContent.records`
+  as for history. A limit of 1–100 keeps the newest matches. With send and
+  history permissions, local MCP clients can use `bridge_reopen {requestId}`
+  to mark a completed request open without dispatching it again. Pass the
+  original client key, not Dot’s `request_id`.
 - [Server::acp] binds one workspace. initialize, session/new (create, exact cwd,
   empty mcpServers), session/prompt (send, current session, text plus optional inline images, audio and embedded resources when enabled).
   [Dot::open] supplies a fresh local routing ID, not a new cloud context.

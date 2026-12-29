@@ -368,7 +368,8 @@ fn bridge_search(init: Value, ready: Value) {
     assert!(listed(&out[1]));
     for (reply, expected) in [
         (&out[2], json!(["First MATCH", "match two"])),
-        (&out[3], json!(["First MATCH"])),
+        // A bounded search keeps the most recent match.
+        (&out[3], json!(["match two"])),
     ] {
         let result = &reply["result"];
         assert_eq!(result["structuredContent"]["records"], expected);

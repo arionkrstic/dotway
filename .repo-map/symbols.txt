@@ -172,12 +172,12 @@ crates/agents/tests/roundtrip.rs:185 function rpc
 crates/agents/tests/roundtrip.rs:188 function run
 crates/agents/tests/roundtrip.rs:200 function servers
 crates/agents/tests/roundtrip.rs:310 function bridge_search
-crates/agents/tests/roundtrip.rs:384 function uncertain_delivery
-crates/agents/tests/roundtrip.rs:387 method open
-crates/agents/tests/roundtrip.rs:390 method message
-crates/agents/tests/roundtrip.rs:393 method history
-crates/agents/tests/roundtrip.rs:417 function facade_roundtrip
-crates/agents/tests/roundtrip.rs:428 function main
+crates/agents/tests/roundtrip.rs:385 function uncertain_delivery
+crates/agents/tests/roundtrip.rs:388 method open
+crates/agents/tests/roundtrip.rs:391 method message
+crates/agents/tests/roundtrip.rs:394 method history
+crates/agents/tests/roundtrip.rs:418 function facade_roundtrip
+crates/agents/tests/roundtrip.rs:429 function main
 crates/cloud/Cargo.toml:-
 crates/cloud/README.md:-
 crates/cloud/src/bin/dotway-stdio.rs:1 function main
