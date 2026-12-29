@@ -4,7 +4,7 @@
 
 <h1 align="center">Dot Way</h1>
 
-<p align="center">Connect your Dot in ChatGPT to local AI agents so they can delegate work to each other.</p>
+<p align="center">Connect your Dot in ChatGPT to any AI agent so they can work together.</p>
 
 <p align="center">
   <a href="#get-started"><strong>Get started</strong></a> &nbsp;
