@@ -53,6 +53,12 @@ impl Client {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_agents_same_key_reverse_replies_and_shared_revocation() {
+    for ids in [["client-grok", "client-muse"], ["local", "client-hermes"]] {
+        exercise_pair(ids).await;
+    }
+}
+
+async fn exercise_pair(ids: [&str; 2]) {
     let dir = tempfile::tempdir().unwrap();
     let f = Arc::new(Fake::default());
     let c = open(&dir.path().join("ledger"), f.clone());
@@ -60,7 +66,6 @@ async fn two_agents_same_key_reverse_replies_and_shared_revocation() {
     rpc(&c, &t, "events/subscribe", sub()).await;
     f.0.lock().unwrap().clear(); // Discard the subscription handshake.
     let channel = c.subscriptions().unwrap()[0].channel.clone();
-    let ids = ["client-grok", "client-muse"];
     let profiles = ids.map(|id| json!({"id":id,"channel":channel,"workspace":dir.path(),"dot":{"send":true,"history":true}}));
     let policy = json!({"owner":"owner","profiles":profiles});
     let host = c
@@ -101,7 +106,15 @@ async fn two_agents_same_key_reverse_replies_and_shared_revocation() {
         }
         let (_, tested, matched) = c.client_health(Some((ids[i], "k"))).unwrap();
         assert!(matched && tested.contains(ids[i]));
-        assert!(!c.client_health(Some((ids[i], "different"))).unwrap().2);
+        let (unrelated, _, confirmed) = c.client_health(Some((ids[i], "different"))).unwrap();
+        assert!(!confirmed);
+        assert_eq!(
+            unrelated.stage, 0,
+            "old replies cannot complete a new setup"
+        );
+        if i == 1 {
+            assert_eq!(c.client_health(Some((ids[0], "k"))).unwrap().0.stage, 2);
+        }
     }
     for (i, client) in clients.iter_mut().enumerate() {
         client.call(3, "bridge_receipt", json!({"requestId":"k"}));

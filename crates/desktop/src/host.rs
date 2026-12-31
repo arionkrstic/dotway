@@ -52,6 +52,9 @@ trait Backend {
     fn suspend(&mut self) -> Result<(), Fault> {
         self.permission(false)
     }
+    fn sessions_available(&self) -> bool {
+        true
+    }
     fn chats_available(&self) -> Result<bool, Fault> {
         self.prompts_available()
     }
@@ -71,7 +74,7 @@ trait Backend {
     fn access(&mut self, local: bool, dot: bool, _scope: &Scope) -> Result<(), Fault> {
         self.permission(local || dot)
     }
-    fn finish(&mut self) -> Result<(), Fault> {
+    fn finish(&mut self, _request: &str) -> Result<(), Fault> {
         Err(STOPPED)
     }
     fn reset(&mut self) -> Result<(), Fault> {
@@ -203,8 +206,8 @@ impl<B: Backend> Host<B> {
                 self.stop();
                 return Ok(Setup);
             }
-            Action::Quit | Action::Retry | Action::StartOver => {
-                if a != Action::Quit {
+            Action::Quit | Action::Pause | Action::Retry | Action::StartOver => {
+                if matches!(a, Action::Retry | Action::StartOver) {
                     self.forget()?;
                 }
                 self.restart = a == Action::StartOver;
@@ -294,8 +297,8 @@ impl<B: Backend> Host<B> {
                 AwaitOAuth
             });
         }
-        if allowed && a == Action::Finish {
-            self.io.finish()?;
+        if allowed && let Action::Finish { request } = &a {
+            self.io.finish(request)?;
         }
         self.authorized = true;
         Ok(if !sub {
@@ -511,7 +514,10 @@ impl Bridge for Service {
                 // A queued disconnect/reset must still revoke durable consent even
                 // if a second teardown has already cancelled its token.
                 if cancel.load(SeqCst)
-                    && !matches!(action, Action::Retry | Action::StartOver | Action::Reset)
+                    && !matches!(
+                        action,
+                        Action::Pause | Action::Retry | Action::StartOver | Action::Reset
+                    )
                 {
                     continue;
                 }
@@ -602,7 +608,15 @@ impl Bridge for Service {
                 }
                 h.io.cancel = cancel.clone();
                 let reset = action == Action::Reset;
-                let disconnected = action == Action::Retry;
+                let disconnected = matches!(action, Action::Retry | Action::Pause);
+                let finishing = matches!(&action, Action::Finish { request }
+                    if probe.as_ref().is_some_and(|(profile, key)| *profile == "local" && key == request));
+                // A stale click must still acknowledge the UI and refresh progress.
+                let action = if matches!(action, Action::Finish { .. }) && !finishing {
+                    Action::CheckSubscription
+                } else {
+                    action
+                };
                 let was_authorized = h.authorized;
                 let mut state = h.step(action);
                 if !h.allowed {
@@ -652,6 +666,7 @@ impl Bridge for Service {
                         ViewState::Subscribed | ViewState::AgentsActive | ViewState::CloudOnly
                     ),
                     local: h.allowed,
+                    saved_access: h.io.preferences().is_some(),
                     dot: h.dot,
                     chats: h.chats,
                     posts: h.posts,
@@ -664,10 +679,11 @@ impl Bridge for Service {
                     total: metrics.total,
                     completed: metrics.completed,
                     failures: metrics.failures,
-                    stage: metrics.stage,
-                    failed: metrics.failed,
+                    stage: if probe.is_some() { metrics.stage } else { 0 },
+                    failed: probe.is_some() && metrics.failed,
                 };
-                let receipt = probe.clone().filter(|_| delivered);
+                let probe = probe.clone();
+                let receipt = probe.as_ref().filter(|_| delivered).cloned();
                 if !was_authorized && health.authorized && !cancel.load(SeqCst) {
                     ui.open();
                 }
@@ -701,6 +717,10 @@ impl Bridge for Service {
                                 s.sync_remote(false, Vec::new());
                             } else {
                                 s.health = health;
+                                s.sync_first_test(
+                                    probe.as_ref().map(|(p, k)| (*p, k.as_str())),
+                                    delivered,
+                                );
                                 s.health.confirmed = s.setup_test.filter(|test| {
                                     receipt
                                         .as_ref()
@@ -717,10 +737,7 @@ impl Bridge for Service {
                                 s.settings = false;
                                 s.confirm_reset = false;
                             }
-                            if finished && health.subscribed && !s.finished {
-                                s.finished = true;
-                                s.open_settings();
-                            }
+                            s.restore_settings(finished, finishing);
                             if changed
                                 && matches!(
                                     state,
@@ -764,7 +781,10 @@ impl Bridge for Service {
                 .fetch_max(attempt.saturating_add(1), SeqCst);
             return;
         }
-        if matches!(a, Action::Retry | Action::StartOver | Action::Reset) {
+        if matches!(
+            a,
+            Action::Pause | Action::Retry | Action::StartOver | Action::Reset
+        ) {
             self.cancel.store(true, SeqCst);
             self.cancel = Arc::default();
             if let Ok(mut map) = self.remote_tokens.lock() {

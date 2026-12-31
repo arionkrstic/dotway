@@ -38,7 +38,7 @@ The default connection gives your plugin a public address. Cloudflare processes 
 
 ### Connect your agent
 
-When you see **Dot is ready!**, choose **Connect an agent → Copy setup prompt** and paste it into **your local agent's chat**. Approve the connection there and keep the chat open until Dot replies. Then choose **Finish** in Dot Way.
+When you see **Dot is ready!**, review the permissions. Supported tools start checked on a new connection. Turn off anything you don’t want, then choose **Connect an agent → Copy setup prompt** and paste it into **your local agent's chat**. Approve the connection there and keep the chat open until Dot replies. Then choose **Finish** in Dot Way.
 
 To add another agent, open **Settings → Connect another agent**.
 
@@ -73,7 +73,7 @@ In Hermes or another local MCP client, use `bridge_history` or `bridge_search` t
 
 ## Manage access
 
-Messaging works with all optional tools off. In **Settings → Tools**, you can let Dot read and create sessions, run and stop tasks, or share files. Task access lets Dot use the agent's local tools.
+Dot Way remembers your choices for the same pairing and agent configuration across restarts and bridge pauses. Messaging works with all optional tools off. In **Settings → Tools**, you can let Dot read and create sessions, run and stop tasks, or share files. Task access lets Dot use the agent's local tools. Under **Session access**, you can also control whether Dot reads visible Hermes chats, posts reports or starts a turn with the chat’s permissions.
 
 To stop local messaging without unpairing Dot, choose **Settings → Connection details → Disconnect local clients**.
 

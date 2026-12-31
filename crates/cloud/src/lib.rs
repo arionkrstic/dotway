@@ -459,16 +459,23 @@ impl Cloud {
                     confirmed |= probe == Some((e.session.agent.as_str(), e.key.as_str()));
                 }
                 h.total += 1;
-                h.failed = matches!(e.receipt.status, Status::Rejected(_));
-                h.failures += u64::from(h.failed);
+                h.failures += u64::from(matches!(e.receipt.status, Status::Rejected(_)));
                 h.completed += u64::from(e.delivered);
+                // Totals are historical. Setup progress belongs only to the watched MCP request.
+                if probe.is_some_and(|(agent, key)| {
+                    e.session.session != "mcp" || e.session.agent != agent || e.key != key
+                }) {
+                    continue;
+                }
+                h.failed = matches!(e.receipt.status, Status::Rejected(_));
+
                 h.stage = match e.receipt.status {
                     Status::Uncertain | Status::Rejected(_) => 1,
                     Status::Admitted => 2,
                     Status::Complete => 3,
                 };
             }
-            if h.completed > 0 {
+            if confirmed || (probe.is_none() && h.completed > 0) {
                 h.stage = 4;
                 h.failed = false;
             }

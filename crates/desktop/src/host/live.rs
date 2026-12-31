@@ -679,6 +679,9 @@ impl Backend for Live {
     fn available(&self) -> bool {
         self.agents.is_some()
     }
+    fn sessions_available(&self) -> bool {
+        self.agents_inbound() && self.agent_grant()
+    }
     fn prompts_available(&self) -> Result<bool, Fault> {
         if !self.agents.as_ref().is_some_and(|a| a.task_support()) {
             return Ok(false);
@@ -788,21 +791,26 @@ impl Backend for Live {
         cloud.set_dot_access(dot);
         Ok(())
     }
-    fn finish(&mut self) -> Result<(), Fault> {
-        if self
+    fn finish(&mut self, request: &str) -> Result<(), Fault> {
+        if !self
             .cloud
             .as_ref()
             .ok_or(STOPPED)?
-            .health()
+            .client_health(Some(("local", request)))
             .map_err(|_| STORAGE)?
-            .completed
-            == 0
+            .2
         {
             return Err(STOPPED);
         }
         let store = self.store.as_mut().ok_or(STORAGE)?;
+        if store.identity.finished {
+            return Ok(());
+        }
         store.identity.finished = true;
-        store.identity.store(&store.entry)
+        store
+            .identity
+            .store(&store.entry)
+            .inspect_err(|_| store.identity.finished = false)
     }
     fn reset(&mut self) -> Result<(), Fault> {
         self.closed.store(true, SeqCst);

@@ -625,6 +625,71 @@ fn opt_out_survives_a_failed_poll_without_erasing_other_choices() {
 }
 
 #[test]
+fn reconnect_after_disabling_every_tool_stays_messaging_only() {
+    let mut h = approved_wake();
+    h.step(Action::Dot(false));
+    h.step(Action::Files(false));
+    h.step(Action::Permission(false));
+    h.step(Action::Quit);
+    let mut h = Host::new(h.io);
+    h.step(enable_saved());
+    assert!(!h.allowed && !h.dot);
+    assert!(
+        h.io.preferences.is_some(),
+        "remember all-off, not fresh setup"
+    );
+    h.step(Action::Connect(crate::Access::default()));
+    assert!(h.allowed && !h.dot && !h.files && !h.chats && !h.posts && !h.prompts && !h.wake);
+}
+
+#[test]
+fn subscription_gap_opt_out_keeps_unrelated_choices() {
+    let mut h = approved_wake();
+    h.io.sub = false;
+    h.step(Action::CheckSubscription);
+    h.step(Action::HermesWake(false));
+    assert!(!h.io.allowed && !h.io.lease_wake);
+    h.io.sub = true;
+    h.step(Action::CheckSubscription);
+    assert!(h.allowed && h.dot && h.chats && h.posts && h.prompts && !h.wake);
+}
+
+#[test]
+fn temporary_pause_keeps_choices_and_does_not_keep_access() {
+    let mut h = approved_wake();
+    h.step(Action::Files(true));
+    h.step(Action::HermesWake(false));
+    h.step(Action::Pause);
+    assert!(!h.allowed && !h.io.active && !h.dot);
+    h.step(enable_saved());
+    assert!(h.allowed && h.dot && h.files && h.chats && h.posts && h.prompts && !h.wake);
+}
+
+#[test]
+fn connect_defaults_and_manual_opt_out_survive_restart() {
+    let mut h = Host::new(Fake {
+        saved: true,
+        auth: true,
+        sub: true,
+        policy: Some("a"),
+        ..Default::default()
+    });
+    h.step(enable_saved());
+    assert!(!h.allowed && !h.dot);
+    h.step(Action::Connect(crate::Access::default()));
+    assert!(h.allowed && h.dot && h.files && h.chats && h.posts && h.prompts && h.wake);
+    h.step(Action::Files(false));
+    h.step(Action::HermesPrompts(false));
+    h.step(Action::Quit);
+    let mut h = Host::new(h.io);
+    h.step(enable_saved());
+    assert!(h.allowed && h.dot && !h.files && h.chats && h.posts && !h.prompts && !h.wake);
+    h.step(Action::Permission(false));
+    h.step(Action::Connect(crate::Access::default()));
+    assert!(h.allowed && h.dot && !h.files && !h.prompts && !h.wake);
+}
+
+#[test]
 fn renewal_gap_on_enable_waits_for_the_same_subscription() {
     for changed in [false, true] {
         let mut h = approved();

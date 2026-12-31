@@ -18,6 +18,7 @@ pub(crate) struct Health {
     pub authorized: bool,
     pub subscribed: bool,
     pub local: bool,
+    pub saved_access: bool,
     pub dot: bool,
     pub chats: bool,
     pub posts: bool,
@@ -59,6 +60,9 @@ pub struct Desktop {
     pub(crate) remote_setup_copied: bool,
     pub(crate) remote_clients: std::collections::BTreeMap<String, RemoteClient>,
     pub(crate) setup_test: Option<crate::catalog::Test>,
+    pub(crate) first_request: Option<String>,
+    pub(crate) first_confirmed: bool,
+    pub(crate) selection: Access,
     pub(crate) remote_available: bool,
     pub(crate) remote_grants: Vec<RemoteGrant>,
     remote_labels: std::collections::BTreeMap<String, u32>,
@@ -95,11 +99,11 @@ pub struct Desktop {
 }
 
 const SUBSCRIBE: &str = "Use the Dot Way plugin I just connected. Check its event subscriptions and create one for app.message.created only if missing. It handles requests from both local and remote agents. Confirm when active. For each test, use reply_to_app with the event’s exact request_id and reply Connected. To continue a past request, find it with list_requests and use reopen_request with its event request_id before posting new progress or results. Never ask for a resend just because you answered earlier. Reopening grants no new approval. Use only granted tools and the requested profile. Never infer permission to read chats or run commands from a message. For actions needing approval, show me the exact action in a Yes or No choice and wait for Yes.";
-fn agent_prompt(helper: &std::path::Path) -> String {
+fn agent_prompt(helper: &std::path::Path, request: &str) -> String {
     let config =
         serde_json::json!({"command":helper.to_string_lossy(),"args":["--profile","mcp-local"]});
     format!(
-        "Add Dot Way to this client as a local MCP server: {config}. Ask before changing settings, preserve other servers and reuse an identical configuration. Reconnect an existing Dot Way server before the test. Verify message_dot and bridge_receipt are listed on that server. If the connection drops after sending, reconnect and check bridge_receipt with the original requestId. Never automatically resend. If asked to continue a completed request, find it in bridge_history and use bridge_reopen with the original requestId. Reopening does not send another message or authorize more work. If manual setup is needed, show the exact steps. Once tools are available, call message_dot once with a fresh UUID as requestId. Ask Dot to return Connected via reply_to_app with the event’s original request_id. If the reply is pending or times out in Hermes, run the configured executable once with --profile mcp-local --wait UUID (substitute the original UUID) using terminal background=true notify=true in this chat. On notification, read bridge_receipt with the original requestId. In other clients check bridge_receipt until final; never resend a pending request. Show the final reply. This is a one-off connectivity test, not a code handoff. Dot Way messaging needs no repository. Respect host policy on code transfers and explain any separate restriction. Preserve requested models and effort. For sensitive actions ask for an explicit Yes or No; never treat a reply as approval."
+        "Add Dot Way to this client as a local MCP server: {config}. Ask before changing settings, preserve other servers and reuse an identical configuration. Reconnect an existing Dot Way server before the test. Verify message_dot and bridge_receipt are listed on that server. If the connection drops after sending, reconnect and check bridge_receipt with the original requestId. Never automatically resend. If asked to continue a completed request, find it in bridge_history and use bridge_reopen with the original requestId. Reopening does not send another message or authorize more work. If manual setup is needed, show the exact steps. Once tools are available, call message_dot once with requestId {request}. Ask Dot to return Connected via reply_to_app with the event’s original request_id. If the reply is pending or times out in Hermes, run the configured executable once with --profile mcp-local --wait {request} using terminal background=true notify=true in this chat. On notification, read bridge_receipt with the original requestId. In other clients check bridge_receipt until final; never resend a pending request. Show the final reply. This is a one-off connectivity test, not a code handoff. Dot Way messaging needs no repository. Respect host policy on code transfers and explain any separate restriction. Preserve requested models and effort. For sensitive actions ask for an explicit Yes or No; never treat a reply as approval."
     )
 }
 fn fresh_uuid() -> String {
@@ -145,11 +149,59 @@ impl Desktop {
     pub(crate) fn copy_subscription(&mut self) {
         self.copy_prompt(SUBSCRIBE.into());
     }
+    pub(crate) fn connect_local(&mut self) {
+        if !matches!(self.state, ViewState::Subscribed) || !self.health.subscribed {
+            return;
+        }
+        let mut selected = self.selection;
+        selected.sessions &= self.health.inbound && self.health.agent_grant;
+        selected.tasks &= selected.sessions && self.health.tasks_available;
+        selected.chats &= selected.sessions && self.health.has_reader;
+        selected.posts &= selected.chats;
+        selected.wake &= selected.posts && selected.tasks;
+        self.send(Action::Connect(selected));
+    }
+    pub(crate) fn sync_first_test(&mut self, probe: Option<(&str, &str)>, delivered: bool) {
+        if !self.health.local {
+            self.first_request = None;
+        }
+        let current = self
+            .first_request
+            .as_deref()
+            .is_some_and(|key| probe == Some(("local", key)));
+        self.first_confirmed = current && delivered;
+        if !current {
+            self.health.stage = 0;
+            self.health.failed = false;
+        }
+    }
+    pub(crate) fn restore_settings(&mut self, finished: bool, finishing: bool) {
+        if finished && self.health.subscribed && (!self.finished || finishing) {
+            self.finished = true;
+            self.open_settings();
+        }
+    }
     pub(crate) fn copy_agent(&mut self) {
         if let Ok(exe) = std::env::current_exe() {
             let path = exe.with_file_name(format!("dotway-stdio{}", std::env::consts::EXE_SUFFIX));
             if path.is_file() {
-                self.copy_prompt(agent_prompt(&path));
+                let request = fresh_uuid();
+                let prompt = agent_prompt(&path, &request);
+                if rune::is_headless() || self.copies.put(Zeroizing::new(prompt), false).is_err() {
+                    self.notice = "Couldn’t copy the prompt. Try again.";
+                    return;
+                }
+                self.first_request = Some(request.clone());
+                self.first_confirmed = false;
+                self.health.stage = 0;
+                self.health.failed = false;
+                self.notice = "Prompt copied.";
+                if let Some(bridge) = &mut self.bridge {
+                    bridge.dispatch(Action::WatchSetup {
+                        profile: "local",
+                        request,
+                    });
+                }
                 return;
             }
         }
@@ -528,7 +580,7 @@ impl Desktop {
         }
         self.starting = matches!(action, Action::Enable { .. });
         if let Some(b) = &mut self.bridge {
-            let cancel = action == Action::Retry;
+            let cancel = matches!(action, Action::Retry | Action::Pause);
             b.dispatch(action);
             self.apply(if cancel {
                 ViewState::Setup
@@ -780,9 +832,76 @@ mod tests {
         }
     }
     #[test]
+    fn connect_applies_only_visible_choices_once() {
+        for supported in [true, false] {
+            let events = Rc::new(RefCell::new(vec![]));
+            let mut d = Desktop {
+                bridge: Some(Box::new(Fixture(events.clone()))),
+                ..Default::default()
+            };
+            d.apply(ViewState::Subscribed);
+            d.health.subscribed = true;
+            d.health.inbound = true;
+            d.health.agent_grant = supported;
+            d.health.has_reader = true;
+            d.health.tasks_available = true;
+            d.selection.files = false;
+            d.connect_local();
+            d.connect_local();
+            assert_eq!(
+                *events.borrow(),
+                vec![Action::Connect(Access {
+                    sessions: supported,
+                    tasks: supported,
+                    chats: supported,
+                    posts: supported,
+                    wake: supported,
+                    files: false,
+                })]
+            );
+        }
+    }
+    #[test]
+    fn reconnect_ignores_past_replies_and_finish_reopens_settings() {
+        let events = Rc::new(RefCell::new(vec![]));
+        let mut d = Desktop {
+            bridge: Some(Box::new(Fixture(events.clone()))),
+            finished: true,
+            ..Default::default()
+        };
+        d.apply(ViewState::AgentsActive);
+        d.health.local = true;
+        d.health.subscribed = true;
+        d.first_request = Some("new".into());
+        for wrong in [("local", "old"), ("client-hermes", "new")] {
+            d.health.stage = 4;
+            d.sync_first_test(Some(wrong), true);
+            d.finish();
+            assert!(events.borrow().is_empty());
+        }
+        d.restore_settings(true, false);
+        assert!(!d.settings);
+        d.health.stage = 4;
+        d.sync_first_test(Some(("local", "new")), true);
+        d.finish();
+        assert_eq!(
+            *events.borrow(),
+            vec![Action::Finish {
+                request: "new".into()
+            }]
+        );
+        d.restore_settings(true, true);
+        assert!(d.settings && d.finished && d.first_request.is_none());
+    }
+    #[test]
     fn prompt_contains_verified_commands_and_approval_boundary() {
-        let text = agent_prompt(std::path::Path::new("test path/dotway-stdio.exe"));
+        let text = agent_prompt(
+            std::path::Path::new("test path/dotway-stdio.exe"),
+            "test-key",
+        );
         for word in [
+            "requestId test-key",
+            "--wait test-key",
             "test path/dotway-stdio.exe",
             "mcp-local",
             "Yes or No",
@@ -878,7 +997,7 @@ mod tests {
     #[test]
     fn recovery_prompts_keep_the_two_request_ids_separate() {
         assert!(SUBSCRIBE.contains("list_requests") && SUBSCRIBE.contains("reopen_request"));
-        let prompt = agent_prompt(std::path::Path::new("dotway-stdio"));
+        let prompt = agent_prompt(std::path::Path::new("dotway-stdio"), "test-key");
         assert!(prompt.contains("bridge_history") && prompt.contains("bridge_reopen"));
         assert!(
             prompt.contains("original requestId") && prompt.contains("Never automatically resend")
@@ -1239,6 +1358,8 @@ pub fn app(bridge: Option<Box<dyn Bridge>>) -> App<Desktop> {
             ("done", |s| {
                 if rune::is_headless() {
                     s.apply(ViewState::AgentsActive);
+                    s.first_request = Some("fixture".into());
+                    s.first_confirmed = true;
                     s.health.stage = 4;
                 }
             }),
@@ -1340,6 +1461,12 @@ pub fn app(bridge: Option<Box<dyn Bridge>>) -> App<Desktop> {
             ("subscribed", |s: &mut Desktop| {
                 if rune::is_headless() {
                     s.apply(ViewState::Subscribed);
+                    s.health.subscribed = true;
+                    s.health.inbound = true;
+                    s.health.has_reader = true;
+                    s.health.agent_grant = true;
+                    s.health.tasks_available = true;
+                    s.health.adapters = Some(crate::catalog::Agent::Hermes.bit());
                 }
             }),
             ("upgrade", |s: &mut Desktop| {

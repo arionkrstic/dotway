@@ -5,6 +5,16 @@ use rune::{
 };
 
 #[test]
+fn past_delivery_cannot_complete_a_reconnect() {
+    let mut s = Desktop::default();
+    s.apply(ViewState::AgentsActive);
+    s.finished = true;
+    s.health.stage = 4;
+    s.health.completed = 3;
+    assert!(!delivered(&s));
+}
+
+#[test]
 fn only_confirmed_delivery_can_finish() {
     fn find<'a>(node: &'a El, key: &str) -> Option<&'a El> {
         if node.key_ref() == Some(key) {
@@ -18,6 +28,8 @@ fn only_confirmed_delivery_can_finish() {
     };
     let mut s = Desktop::default();
     s.apply(ViewState::AgentsActive);
+    s.first_request = Some("current".into());
+    s.first_confirmed = true;
     for stage in 0..=4 {
         for failed in [false, true] {
             s.health.stage = stage;
@@ -48,6 +60,8 @@ fn only_confirmed_delivery_can_finish() {
 fn delivery_keeps_milestones_mounted_through_success() {
     let mut s = Desktop::default();
     s.apply(ViewState::AgentsActive);
+    s.first_request = Some("current".into());
+    s.first_confirmed = true;
     for spring in [Spring::NONE, Spring::new(0.10, 0.)] {
         let style = Style {
             t: tok::theme(false),
@@ -99,8 +113,12 @@ fn typing_and_notices_do_not_restart_page_motion() {
     assert_ne!(after.key_ref(), style.page(&s).key_ref());
 }
 
-fn delivered(s: &Desktop) -> bool {
-    matches!(s.state, ViewState::AgentsActive) && s.health.stage == 4 && !s.health.failed
+pub(crate) fn delivered(s: &Desktop) -> bool {
+    matches!(s.state, ViewState::AgentsActive)
+        && s.first_request.is_some()
+        && s.first_confirmed
+        && s.health.stage == 4
+        && !s.health.failed
 }
 
 pub(super) struct Style {
@@ -866,16 +884,105 @@ impl Style {
                 return body;
             }
             Subscribed | CloudOnly => {
-                let mut body = col()
-                    .gap(16.)
-                    .child(row().center().child(self.checkmark(48.)))
-                    .child(self.heading("Dot is ready!"));
+                let mut body = col().gap(8.).child(
+                    row()
+                        .center()
+                        .gap(10.)
+                        .child(self.checkmark(26.))
+                        .child(self.heading("Dot is ready!").w(128.)),
+                );
                 if matches!(s.state, Subscribed) {
-                    body = body
-                        .child(self.info("Connecting lets local agents message Dot and read their own bridge history. Session access and tasks are separate."))
-                        .child(self.button("next", "Connect an agent", true, true, |s| {
-                            s.send(Action::Permission(true))
-                        }));
+                    let h = &s.health;
+                    let p = s.selection;
+                    body =
+                        body.child(self.info(
+                            "Local agents can message Dot and read their own bridge history.",
+                        ));
+                    if h.saved_access {
+                        body =
+                            body.child(self.info("Reconnecting keeps your saved tool settings."));
+                    } else {
+                        let mut tools = col().radius(10.).fill(self.t.card);
+                        if h.inbound && h.agent_grant {
+                            let names = crate::catalog::Agent::ALL
+                                .into_iter()
+                                .filter(|app| h.adapters.is_some_and(|bits| bits & app.bit() != 0))
+                                .map(crate::catalog::Agent::name)
+                                .collect::<Vec<_>>();
+                            if !names.is_empty() {
+                                body = body.child(self.info(&format!(
+                                    "Agents in your home folder: {}.",
+                                    names.join(", ")
+                                )));
+                            }
+                            if names.is_empty() || h.custom {
+                                body = body.child(self.info(
+                                    "Custom profiles use their approved folders and actions.",
+                                ));
+                            }
+                            tools = tools.child(self.settings_switch(
+                                "initial-sessions",
+                                "Dot can read and create sessions",
+                                p.sessions,
+                                |s, on| s.selection.sessions = on,
+                            ));
+                            if p.sessions && h.tasks_available {
+                                tools = tools.child(self.settings_switch(
+                                    "initial-tasks",
+                                    "Dot can run and stop tasks",
+                                    p.tasks,
+                                    |s, on| s.selection.tasks = on,
+                                ));
+                            }
+                            if p.sessions && h.has_reader {
+                                tools = tools.child(self.settings_switch(
+                                    "initial-chats",
+                                    "Read visible Hermes chats",
+                                    p.chats,
+                                    |s, on| s.selection.chats = on,
+                                ));
+                                if p.chats {
+                                    tools = tools.child(self.settings_switch(
+                                        "initial-posts",
+                                        "Post reports to those chats",
+                                        p.posts,
+                                        |s, on| s.selection.posts = on,
+                                    ));
+                                    if p.posts && p.tasks && h.tasks_available {
+                                        tools = tools.child(self.settings_switch(
+                                            "initial-wake",
+                                            "Start a turn when a report arrives",
+                                            p.wake,
+                                            |s, on| s.selection.wake = on,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        body = body.child(tools.child(self.settings_switch(
+                            "initial-files",
+                            "Share files with Dot",
+                            p.files,
+                            |s, on| s.selection.files = on,
+                        )));
+                        if h.inbound && h.agent_grant && h.tasks_available && p.sessions && p.tasks
+                        {
+                            body =
+                                body.child(self.info(
+                                    "Tasks and turns use your agent’s tools and permissions.",
+                                ));
+                        }
+                    }
+                    body = body.child(
+                        self.button(
+                            "next",
+                            "Connect an agent",
+                            true,
+                            true,
+                            Desktop::connect_local,
+                        )
+                        .h(44.),
+                    );
                 } else {
                     body = body.child(self.info("No local agents are configured."));
                 }

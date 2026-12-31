@@ -32,8 +32,33 @@ pub enum Route {
     Custom,
 }
 
+/// Initial selections, not a grant. Only Connect applies them to the approved scope.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Access {
+    pub sessions: bool,
+    pub tasks: bool,
+    pub files: bool,
+    pub chats: bool,
+    pub posts: bool,
+    pub wake: bool,
+}
+impl Default for Access {
+    fn default() -> Self {
+        Self {
+            sessions: true,
+            tasks: true,
+            files: true,
+            chats: true,
+            posts: true,
+            wake: true,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Action {
+    Connect(Access),
+    Pause,
     WatchSetup {
         profile: &'static str,
         request: String,
@@ -48,7 +73,9 @@ pub enum Action {
         id: String,
     },
     RevokeAllRemoteAgents,
-    Finish,
+    Finish {
+        request: String,
+    },
     Reset,
     Dot(bool),
     HermesChats(bool),

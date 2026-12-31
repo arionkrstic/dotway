@@ -171,17 +171,18 @@ impl Desktop {
     pub(crate) fn open_settings(&mut self) {
         self.leave_remote();
         self.setup_test = None;
+        self.first_request = None;
+        self.first_confirmed = false;
         self.settings_page = SettingsPage::Main;
         self.confirm_reset = false;
         self.settings = true;
         self.notice = "";
     }
     pub(crate) fn finish(&mut self) {
-        if matches!(self.state, ViewState::AgentsActive)
-            && self.health.stage == 4
-            && !self.health.failed
+        if crate::view::delivered(self)
+            && let Some(request) = self.first_request.clone()
         {
-            self.send(Action::Finish);
+            self.send(Action::Finish { request });
         }
     }
     fn set_startup(&mut self, on: bool) {
@@ -245,7 +246,7 @@ impl Desktop {
         #[cfg(feature = "relay")]
         if self.model.route == crate::Route::Relay && relay_enabled(Some(on)) != Some(on) {
             if !on {
-                self.send(Action::Retry);
+                self.send(Action::Pause);
             }
             self.notice = "Couldn’t save the bridge setting.";
             return;
@@ -255,7 +256,7 @@ impl Desktop {
                 self.send(a);
             }
         } else {
-            self.send(Action::Retry);
+            self.send(Action::Pause);
         }
     }
     fn reset_connection(&mut self) {
@@ -481,7 +482,7 @@ pub(crate) enum SettingsPage {
 }
 
 impl crate::view::Style {
-    fn settings_switch(
+    pub(super) fn settings_switch(
         &self,
         key: &'static str,
         label: &'static str,
