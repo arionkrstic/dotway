@@ -200,6 +200,42 @@ impl Drop for Host {
     }
 }
 impl Cloud {
+    /// Desktop-only: replace retired generated launchers after explicit approval.
+    /// Never carry previously created session bindings to a new installation.
+    pub fn approve_managed_hermes(&self, profiles: &[Value]) -> Result<()> {
+        let guard = self.0.routes.lock().map_err(|_| Error::Storage)?;
+        if guard.upgrade().is_some() {
+            return Err(Error::Conflict);
+        }
+        self.update(|l| {
+            for value in profiles {
+                let p: Policy =
+                    serde_json::from_value(value.clone()).map_err(|_| Error::Invalid)?;
+                if !matches!(
+                    p.id.as_str(),
+                    "hermes" | "hermes-desktop" | "hermes-prompts"
+                ) || !p.agent.launch
+                    || !p.args.is_empty()
+                    || !p.sessions.is_empty()
+                    || p.channel.is_some()
+                    || !p
+                        .program
+                        .as_ref()
+                        .is_some_and(|p| p.is_absolute() && p.is_file())
+                {
+                    return Err(Error::Invalid);
+                }
+                let digest = hash(&serde_json::to_string(&p).map_err(|_| Error::Invalid)?);
+                if let Some(pin) = l.routing.pins.get_mut(&p.id)
+                    && *pin != digest
+                {
+                    *pin = digest;
+                    l.routing.created.remove(&p.id);
+                }
+            }
+            Ok(())
+        })
+    }
     /// Preflight optional generated launchers without modifying any pin. Attachment
     /// still validates the complete policy, including custom profiles and channels.
     pub fn desktop_launcher_conflicts(&self, profiles: &[Value]) -> Result<BTreeSet<String>> {

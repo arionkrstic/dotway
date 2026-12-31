@@ -24,6 +24,16 @@ pub(super) struct Preferences {
 }
 
 impl Choices {
+    pub(super) fn selection(&self) -> crate::Access {
+        crate::Access {
+            sessions: self.dot,
+            tasks: self.prompts,
+            files: self.files,
+            chats: self.chats,
+            posts: self.posts,
+            wake: self.wake,
+        }
+    }
     fn update(&mut self, action: &Action) -> bool {
         match action {
             Action::Permission(on) => self.local = *on,
@@ -128,10 +138,11 @@ impl<B: Backend> Host<B> {
             Choices::default()
         };
         if let Some(saved) = self.io.preferences() {
-            if !available || !scope.durable() || saved.scope != scope {
-                self.forget()?;
+            if !available || !scope.durable() || saved.scope != scope || self.io.needs_approval() {
+                self.io.invalidate_access()?;
             } else if (same && self.suspended.is_none())
-                || (self.scope.is_none() && matches!(action, Action::Enable { .. }))
+                || (self.scope.is_none()
+                    && matches!(action, Action::Enable { .. } | Action::Connect(_)))
             {
                 // The live lease reflects readiness, not the owner's full consent.
                 // Only an explicit enable can restore an inactive identity.
@@ -157,15 +168,23 @@ impl<B: Backend> Host<B> {
             wanted = previous;
         }
 
+        if self.scope.is_none()
+            && !matches!(action, Action::Connect(_))
+            && (self.io.needs_approval()
+                || self
+                    .io
+                    .preferences()
+                    .is_some_and(|p| p.scope.policy.is_none()))
+        {
+            return Ok(());
+        }
         // Keep the pinned choices through a renewal gap. Only revocations
         // may mutate them while the subscription is unavailable.
         let explicit = if !subscribed {
             if action.is_revocation() {
                 wanted.update(action);
             }
-            if scope.binding.is_none() {
-                self.forget()?;
-            } else if wanted.local || wanted.dot {
+            if scope.binding.is_some() && (wanted.local || wanted.dot) {
                 if self.allowed || self.dot {
                     self.io.suspend()?;
                 }
@@ -182,7 +201,13 @@ impl<B: Backend> Host<B> {
                     "Couldn’t save access. Check the agent configuration and subscription.",
                 );
             }
-            if self.io.preferences().is_none() {
+            if self
+                .io
+                .preferences()
+                .is_none_or(|p| p.scope.policy.is_none())
+            {
+                self.io
+                    .approve_launchers(scope.policy.as_deref().ok_or(STOPPED)?)?;
                 let dot = selection.sessions && self.io.sessions_available();
                 let chats = dot && selection.chats && self.io.chats_available()?;
                 let posts = chats && selection.posts;

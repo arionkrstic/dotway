@@ -59,8 +59,8 @@ fn apply(run: &mut impl RunValue, exe: &str, request: Request) -> Option<bool> {
     let current = run.read()?;
     let enabled = match current.as_deref() {
         None => false,
-        Some(s) if s == quoted => true,
-        Some(s) if old_copy(s) => false,
+        Some(s) if s.eq_ignore_ascii_case(&quoted) => true,
+        Some(s) if s.eq_ignore_ascii_case(exe) || old_copy(s) => false,
         Some(_) => return None,
     };
     let on = match request {
@@ -154,6 +154,22 @@ mod tests {
             }
             Some(())
         }
+    }
+
+    #[test]
+    fn current_unquoted_install_can_be_repaired_without_automatic_writes() {
+        let mut run = Fake {
+            value: Some(EXE.to_ascii_lowercase()),
+            ..Fake::default()
+        };
+        assert_eq!(apply(&mut run, EXE, Initialize), Some(false));
+        assert_eq!(run.writes, 0);
+        assert_eq!(apply(&mut run, EXE, Set(true)), Some(true));
+        assert_eq!(
+            apply(&mut run, &EXE.to_ascii_uppercase(), Inspect),
+            Some(true)
+        );
+        assert_eq!(run.writes, 1);
     }
 
     #[test]

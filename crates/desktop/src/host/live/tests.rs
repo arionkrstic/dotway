@@ -400,6 +400,37 @@ async fn exercise(address: &str) {
     assert_ne!(agents.consent_key(), original);
     agents.reconcile(&reopened).unwrap();
     assert_eq!(agents.consent_key(), original);
+    std::fs::remove_dir_all(install.join("environments/old")).unwrap();
+    agents.detect(home, home);
+    let replacement = agents.consent_key();
+    agents.reconcile(&reopened).unwrap();
+    assert!(agents.hermes_default() && agents.task_support());
+    assert_eq!(agents.consent_key(), replacement);
+    assert!(agents.needs_approval());
+    assert!(
+        agents
+            .start(reopened.clone(), OWNER, lease.clone())
+            .is_err()
+    );
+    assert!(
+        agents
+            .approve_launchers(&reopened, original.as_deref().unwrap())
+            .is_err()
+    );
+    assert!(agents.needs_approval());
+    assert!(
+        reopened
+            .approve_managed_hermes(&[
+                serde_json::json!({"id":"custom","workspace":home,"agent":{"launch":true}})
+            ])
+            .is_err()
+    );
+    agents
+        .approve_launchers(&reopened, replacement.as_deref().unwrap())
+        .unwrap();
+    agents.detect(home, home);
+    agents.reconcile(&reopened).unwrap();
+    assert!(!agents.needs_approval());
     reopened.set_local_access(true);
     agents
         .start(reopened.clone(), OWNER, lease.clone())

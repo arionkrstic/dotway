@@ -22,7 +22,9 @@ fn hermes_program(home: &std::path::Path, data: &std::path::Path) -> Option<Path
     };
     let mut candidates = vec![
         home.join(".local/bin").join(name),
-        home.join(".hermes/hermes-agent/venv/bin").join(name),
+        home.join(".hermes/hermes-agent/venv")
+            .join(if cfg!(windows) { "Scripts" } else { "bin" })
+            .join(name),
     ];
     {
         // Use the installed environment, not a Windows Store execution alias.
@@ -45,16 +47,26 @@ fn hermes_program(home: &std::path::Path, data: &std::path::Path) -> Option<Path
                 continue;
             };
             let dir = PathBuf::from(path);
-            if dir.file_name().is_some_and(|x| x == "venv")
-                && dir.parent().and_then(|p| p.parent())
-                    == Some(base.join("environments").as_path())
+            let Some(version) = dir.parent().and_then(|p| p.file_name()) else {
+                continue;
+            };
+            let expected = base.join("environments").join(version).join("venv");
+            if (dir == expected
+                || (cfg!(windows)
+                    && dir
+                        .components()
+                        .map(|c| c.as_os_str().to_ascii_lowercase())
+                        .eq(expected
+                            .components()
+                            .map(|c| c.as_os_str().to_ascii_lowercase()))))
                 && !dir
                     .components()
                     .any(|c| matches!(c, std::path::Component::ParentDir))
             {
                 managed.push((
                     facts.metadata().and_then(|m| m.modified()).ok(),
-                    dir.join(if cfg!(windows) { "Scripts" } else { "bin" })
+                    expected
+                        .join(if cfg!(windows) { "Scripts" } else { "bin" })
                         .join(name),
                 ));
             }
@@ -83,6 +95,7 @@ fn hermes_program(home: &std::path::Path, data: &std::path::Path) -> Option<Path
 pub(super) struct Local {
     adapters: Vec<Adapter>,
     hermes: Option<(PathBuf, PathBuf)>,
+    pending: Option<String>,
     dir: PathBuf,
     vault: Vault,
     host: Option<Host>,
@@ -151,6 +164,7 @@ impl Local {
         Self {
             dir,
             hermes: None,
+            pending: None,
             adapters: vec![],
             vault: Box::new(vault),
             host: None,
@@ -223,6 +237,7 @@ fn reader_python(program: &std::path::Path) -> Option<PathBuf> {
 }
 impl Agents for Local {
     fn reconcile(&mut self, cloud: &Cloud) -> Result<(), Fault> {
+        self.pending = None;
         let Ok((policy, true)) = self.configuration(OWNER) else {
             return Ok(());
         };
@@ -245,10 +260,7 @@ impl Agents for Local {
             let id = a.agent.id();
             !changed.contains(id) && !changed.contains(&format!("{id}-prompts"))
         });
-        if hermes_changed(&changed) && !changed.contains("hermes") {
-            self.hermes = None;
-        }
-        if changed.contains("hermes")
+        if hermes_changed(&changed)
             && let Some((program, home)) = self.hermes.take()
         {
             // Managed updates retain sibling environments. Only restore one if
@@ -280,8 +292,43 @@ impl Agents for Local {
                     }
                     self.hermes = None;
                 }
+                if self.hermes.is_none() {
+                    // Retain the detected installation for review, never passive launch.
+                    self.hermes = Some((program, home));
+                    self.pending = Some(self.policy_key().ok_or(POLICY)?);
+                }
             }
         }
+        Ok(())
+    }
+    fn needs_approval(&self) -> bool {
+        self.pending.is_some()
+    }
+    fn approve_launchers(&mut self, cloud: &Cloud, key: &str) -> Result<(), Fault> {
+        let Some(expected) = self.pending.as_deref() else {
+            return Ok(());
+        };
+        if key != expected || self.policy_key().as_deref() != Some(key) || !self.hermes_default() {
+            return Err(POLICY);
+        }
+        let mut generated = json!({"owner":OWNER,"profiles":[]});
+        self.merge(&mut generated, "subscription")?;
+        let profiles = generated["profiles"]
+            .as_array()
+            .ok_or(POLICY)?
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p["id"].as_str(),
+                    Some("hermes" | "hermes-desktop" | "hermes-prompts")
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        cloud
+            .approve_managed_hermes(&profiles)
+            .map_err(|_| POLICY)?;
+        self.pending = None;
         Ok(())
     }
     fn consent_key(&self) -> Option<String> {
@@ -313,7 +360,7 @@ impl Agents for Local {
     }
     fn start(&mut self, cloud: Cloud, owner: &'static str, lease: Lease) -> Result<(), Fault> {
         self.stop();
-        if !lease.active() || !self.dir.is_absolute() {
+        if self.pending.is_some() || !lease.active() || !self.dir.is_absolute() {
             return Err(STOPPED);
         }
         let (mut policy, defaults) = self.configuration(owner)?;
@@ -539,6 +586,38 @@ fn hermes_discovery_requires_the_installed_binary() {
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
     std::fs::write(&bin, []).unwrap();
     assert_eq!(hermes_program(root, root), Some(bin));
+}
+#[cfg(all(test, windows))]
+#[test]
+fn windows_legacy_scripts_and_case_insensitive_managed_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let old = root.join(".hermes/hermes-agent/venv/Scripts/hermes-acp.exe");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, []).unwrap();
+    assert_eq!(hermes_program(root, root).as_ref(), Some(&old));
+    std::fs::remove_file(old).unwrap();
+    let install = root.join("hermes/installs/test");
+    let venv = install.join("environments/new/venv");
+    let exe = venv.join("Scripts/hermes-acp.exe");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, []).unwrap();
+    let set = |path: &str| {
+        std::fs::write(
+            install.join("facts.json"),
+            json!({"packages":{"venv":{"environment":path}}}).to_string(),
+        )
+        .unwrap()
+    };
+    let path = venv
+        .to_str()
+        .unwrap()
+        .replace('\\', "/")
+        .replace("environments/", "Environments/");
+    set(&path.replace("new/", "new/../new/"));
+    assert!(hermes_program(root, root).is_none());
+    set(&path);
+    assert_eq!(hermes_program(root, root), Some(exe));
 }
 impl Drop for Local {
     fn drop(&mut self) {

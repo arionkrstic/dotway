@@ -573,8 +573,8 @@ fn transient_lookup_error_stops_but_does_not_forget() {
 }
 
 #[test]
-fn revocation_and_scope_changes_forget_even_if_the_old_scope_returns() {
-    for action in [Action::Retry, Action::StartOver, Action::Reset] {
+fn scope_changes_require_review_even_if_the_old_scope_returns() {
+    for action in [Action::StartOver, Action::Reset] {
         let mut h = approved();
         h.step(action);
         h.step(enable_saved());
@@ -592,7 +592,12 @@ fn revocation_and_scope_changes_forget_even_if_the_old_scope_returns() {
             _ => h.io.preferences.as_mut().unwrap().scope.id = "another".into(),
         }
         h.step(enable_saved());
-        assert!(!h.io.allowed && h.io.preferences.is_none());
+        assert!(!h.io.allowed);
+        let saved =
+            h.io.preferences
+                .as_ref()
+                .expect("remember choices without a grant");
+        assert!(saved.scope.policy.is_none() && saved.choices.local && saved.choices.dot);
         h.step(Action::Quit);
         h.io.auth = true;
         h.io.binding_changed = false;
@@ -622,6 +627,37 @@ fn opt_out_survives_a_failed_poll_without_erasing_other_choices() {
     h.io.fail = false;
     h.step(enable_saved());
     assert!(h.allowed && h.dot && h.io.lease_prompts && !h.io.lease_chats && !h.io.lease_posts);
+}
+
+#[test]
+fn policy_auth_and_retry_keep_saved_tools_without_restoring_access() {
+    for change in 0..3 {
+        let mut h = approved_wake();
+        h.step(Action::Files(false));
+        h.step(Action::HermesPrompts(false));
+        match change {
+            0 => h.io.auth = false,
+            1 => h.io.policy = Some("policy-b"),
+            _ => {
+                h.step(Action::Retry);
+            }
+        }
+        if change != 2 {
+            h.step(Action::CheckSubscription);
+        }
+        h.step(Action::Quit);
+        let mut h = Host::new(h.io);
+        h.io.auth = true;
+        h.step(enable_saved());
+        assert!(!h.allowed && !h.dot);
+        let selection = h.io.preferences.as_ref().unwrap().choices.selection();
+        assert!(selection.sessions && selection.chats && !selection.files && !selection.tasks);
+        h.step(Action::Connect(selection));
+        assert!(h.allowed && h.dot && h.chats && !h.files && !h.prompts);
+        h.step(Action::Quit);
+        h.step(enable_saved());
+        assert!(h.allowed && h.dot && !h.files && !h.prompts);
+    }
 }
 
 #[test]
@@ -715,7 +751,8 @@ fn live_policy_change_revokes_and_unkeyed_grants_are_session_only() {
     let mut h = approved();
     h.io.policy = None;
     h.step(Action::CheckSubscription);
-    assert!(!h.io.allowed && h.io.preferences.is_none());
+    assert!(!h.io.allowed && h.io.preferences.as_ref().unwrap().scope.policy.is_none());
+    h.io.preferences = None;
     h.step(Action::Dot(true));
     assert!(h.dot);
     h.step(Action::Quit);

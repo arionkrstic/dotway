@@ -1077,7 +1077,7 @@ impl crate::view::Style {
                 controls = controls.child(self.info(
                     "To use sessions, reconnect Dot Way in ChatGPT and approve agent access.",
                 ));
-            } else if h.inbound {
+            } else if h.inbound && h.review_access.is_none() && !h.launcher_changed {
                 controls = controls.child(self.settings_switch(
                     "dot",
                     "Dot can read and create sessions",

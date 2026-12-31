@@ -37,6 +37,21 @@ struct Registration {
     callback: Option<String>,
 }
 trait Backend {
+    // Keep choices for review, but never restore an invalidated grant.
+    fn invalidate_access(&mut self) -> Result<(), Fault> {
+        if let Some(mut saved) = self.preferences().cloned()
+            && saved.scope.policy.take().is_some()
+        {
+            self.save_preferences(Some(saved))?;
+        }
+        Ok(())
+    }
+    fn needs_approval(&self) -> bool {
+        false
+    }
+    fn approve_launchers(&mut self, _key: &str) -> Result<(), Fault> {
+        Ok(())
+    }
     fn renewal_binding(&self) -> Result<Option<String>, Fault> {
         Ok(None)
     }
@@ -207,7 +222,9 @@ impl<B: Backend> Host<B> {
                 return Ok(Setup);
             }
             Action::Quit | Action::Pause | Action::Retry | Action::StartOver => {
-                if matches!(a, Action::Retry | Action::StartOver) {
+                if matches!(a, Action::Retry) {
+                    self.io.invalidate_access()?;
+                } else if matches!(a, Action::StartOver) {
                     self.forget()?;
                 }
                 self.restart = a == Action::StartOver;
@@ -316,6 +333,12 @@ impl<B: Backend> Host<B> {
 /// Parent integration. Start only pre-approved local bindings; stop must join and
 /// invalidate every session. Called serially on the host worker, never on Rune.
 pub trait Agents: Send + 'static {
+    fn needs_approval(&self) -> bool {
+        false
+    }
+    fn approve_launchers(&mut self, _cloud: &Cloud, _key: &str) -> Result<(), Fault> {
+        Ok(())
+    }
     fn reconcile(&mut self, _cloud: &Cloud) -> Result<(), Fault> {
         Ok(())
     }
@@ -666,7 +689,13 @@ impl Bridge for Service {
                         ViewState::Subscribed | ViewState::AgentsActive | ViewState::CloudOnly
                     ),
                     local: h.allowed,
-                    saved_access: h.io.preferences().is_some(),
+                    saved_access: h.io.preferences().is_some_and(|p| p.scope.policy.is_some()),
+                    review_access: h
+                        .io
+                        .preferences()
+                        .filter(|p| p.scope.policy.is_none())
+                        .map(|p| p.choices.selection()),
+                    launcher_changed: h.io.needs_approval(),
                     dot: h.dot,
                     chats: h.chats,
                     posts: h.posts,
@@ -716,6 +745,11 @@ impl Bridge for Service {
                                 s.health.subscribed = false;
                                 s.sync_remote(false, Vec::new());
                             } else {
+                                if s.health.review_access != health.review_access
+                                    || (!s.health.subscribed && health.subscribed)
+                                {
+                                    s.selection = health.review_access.unwrap_or_default();
+                                }
                                 s.health = health;
                                 s.sync_first_test(
                                     probe.as_ref().map(|(p, k)| (*p, k.as_str())),

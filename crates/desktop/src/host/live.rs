@@ -729,6 +729,15 @@ impl Backend for Live {
             .renewal_binding()
             .map_err(|_| STORAGE)
     }
+    fn needs_approval(&self) -> bool {
+        self.agents.as_ref().is_some_and(|a| a.needs_approval())
+    }
+    fn approve_launchers(&mut self, key: &str) -> Result<(), Fault> {
+        self.agents
+            .as_mut()
+            .ok_or(STOPPED)?
+            .approve_launchers(self.cloud.as_ref().ok_or(STOPPED)?, key)
+    }
     fn consent_key(&self) -> Option<String> {
         self.agents.as_ref()?.consent_key()
     }
@@ -777,7 +786,7 @@ impl Backend for Live {
         let (auth, subscribed) = self.status()?;
         if !auth || self.renewal_binding()? != scope.binding || self.consent_key() != scope.policy {
             self.permission(false)?;
-            self.save_preferences(None)?;
+            self.invalidate_access()?;
             return Err(STOPPED);
         }
         if !subscribed || self.cancel.load(SeqCst) {

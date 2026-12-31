@@ -19,6 +19,8 @@ pub(crate) struct Health {
     pub subscribed: bool,
     pub local: bool,
     pub saved_access: bool,
+    pub review_access: Option<Access>,
+    pub launcher_changed: bool,
     pub dot: bool,
     pub chats: bool,
     pub posts: bool,

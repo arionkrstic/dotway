@@ -898,6 +898,14 @@ impl Style {
                         body.child(self.info(
                             "Local agents can message Dot and read their own bridge history.",
                         ));
+                    if h.launcher_changed {
+                        body = body.child(
+                            self.info("Hermes moved. Connect to approve the new installation."),
+                        );
+                    } else if h.review_access.is_some() {
+                        body =
+                            body.child(self.info("Review your saved tools before reconnecting."));
+                    }
                     if h.saved_access {
                         body =
                             body.child(self.info("Reconnecting keeps your saved tool settings."));
